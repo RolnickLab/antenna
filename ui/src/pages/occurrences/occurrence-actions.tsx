@@ -3,7 +3,6 @@ import { BasicTooltip, IdentificationScore } from 'nova-ui-kit'
 import { Agree } from 'pages/occurrence-details/agree/agree'
 import { IdQuickActions } from 'pages/occurrence-details/id-quick-actions/id-quick-actions'
 import { SuggestIdPopover } from 'pages/occurrence-details/suggest-id/suggest-id-popover'
-import { STRING, translate } from 'utils/language'
 import { UserPermission } from 'utils/user/types'
 import { useUserInfo } from 'utils/user/userInfoContext'
 
@@ -22,21 +21,11 @@ export const OccurrenceActions = ({
 
   return (
     <div className="flex flex-wrap items-center justify-start gap-2">
-      {showScore && item.determinationScore !== undefined ? (
-        <BasicTooltip
-          content={
-            item.determinationVerified
-              ? translate(STRING.VERIFIED_BY, {
-                  name: item.determinationVerifiedBy?.name,
-                })
-              : translate(STRING.MACHINE_PREDICTION_SCORE, {
-                  score: `${item.determinationScore}`,
-                })
-          }
-        >
+      {showScore && item.displayScore !== undefined ? (
+        <BasicTooltip content={item.displayScoreTooltip}>
           <IdentificationScore
             confirmed={item.determinationVerified}
-            confidenceScore={item.determinationScore}
+            confidenceScore={item.displayScore}
           />
         </BasicTooltip>
       ) : null}

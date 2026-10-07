@@ -328,6 +328,8 @@ export enum STRING {
   LOADING_DATA,
   LOADING_HIGHER_RESOLUTION,
   MACHINE_PREDICTION_SCORE,
+  BEST_MACHINE_PREDICTION_MODEL,
+  BEST_MACHINE_PREDICTION_SCORE,
   MACHINE_SUGGESTION,
   MANAGE_ACCESS_FOR,
   MOST_IDENTIFICATIONS,
@@ -764,6 +766,9 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.LOADING_DATA]: 'Loading data',
   [STRING.LOADING_HIGHER_RESOLUTION]: 'Loading higher resolution',
   [STRING.MACHINE_PREDICTION_SCORE]: 'Machine prediction score\n{{score}}',
+  [STRING.BEST_MACHINE_PREDICTION_MODEL]: 'by {{algorithm}}',
+  [STRING.BEST_MACHINE_PREDICTION_SCORE]:
+    'Best machine prediction\n{{taxon}} ({{score}})',
   [STRING.MACHINE_SUGGESTION]: 'Machine suggestion',
   [STRING.MANAGE_ACCESS_FOR]: 'Manage access for {{user}}.',
   [STRING.MOST_IDENTIFICATIONS]: 'Most identifications',

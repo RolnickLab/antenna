@@ -149,21 +149,11 @@ export const OccurrenceDetails = ({
           taxon={occurrence.determinationTaxon}
         />
         <div className={styles.taxonActions}>
-          {occurrence.determinationScore !== undefined ? (
-            <BasicTooltip
-              content={
-                occurrence.determinationVerified
-                  ? translate(STRING.VERIFIED_BY, {
-                      name: occurrence.determinationVerifiedBy?.name,
-                    })
-                  : translate(STRING.MACHINE_PREDICTION_SCORE, {
-                      score: `${occurrence.determinationScore}`,
-                    })
-              }
-            >
+          {occurrence.displayScore !== undefined ? (
+            <BasicTooltip content={occurrence.displayScoreTooltip}>
               <IdentificationScore
                 confirmed={occurrence.determinationVerified}
-                confidenceScore={occurrence.determinationScore}
+                confidenceScore={occurrence.displayScore}
               />
             </BasicTooltip>
           ) : null}

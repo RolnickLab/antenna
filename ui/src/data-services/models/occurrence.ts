@@ -6,6 +6,19 @@ import { Taxon } from './taxa'
 
 export type ServerOccurrence = any // TODO: Update this type
 
+export interface ServerBestMachinePrediction {
+  taxon: { id: number; name: string } | null
+  algorithm: { id: number; name: string } | null
+  score: number
+}
+
+export interface BestMachinePrediction {
+  algorithmName?: string
+  score: number
+  scoreLabel: string
+  taxonName?: string
+}
+
 export class Occurrence {
   protected readonly _occurrence: ServerOccurrence
   private readonly _determinationTaxon: Taxon
@@ -19,6 +32,22 @@ export class Occurrence {
     this._images = occurrence.detection_images
       .filter((src: string) => !!src.length)
       .map((src: string) => ({ src }))
+  }
+
+  get bestMachinePrediction(): BestMachinePrediction | undefined {
+    const prediction: ServerBestMachinePrediction | null | undefined =
+      this._occurrence.best_machine_prediction
+
+    if (!prediction || prediction.score === null) {
+      return undefined
+    }
+
+    return {
+      algorithmName: prediction.algorithm?.name,
+      score: prediction.score,
+      scoreLabel: prediction.score.toFixed(2),
+      taxonName: prediction.taxon?.name,
+    }
   }
 
   get createdAt(): Date {
@@ -87,6 +116,44 @@ export class Occurrence {
     }
 
     return undefined
+  }
+
+  // A verification stores a fixed score of 1.0, so verified rows show the model's own score instead.
+  get displayScore(): number | undefined {
+    if (this.determinationVerified && this.bestMachinePrediction) {
+      return this.bestMachinePrediction.score
+    }
+
+    return this.determinationScore
+  }
+
+  get displayScoreTooltip(): string {
+    if (!this.determinationVerified) {
+      return translate(STRING.MACHINE_PREDICTION_SCORE, {
+        score: `${this.determinationScore}`,
+      })
+    }
+
+    const verifiedBy = translate(STRING.VERIFIED_BY, {
+      name: this.determinationVerifiedBy.name,
+    })
+    const prediction = this.bestMachinePrediction
+
+    if (!prediction) {
+      return verifiedBy
+    }
+
+    const machinePrediction = translate(STRING.BEST_MACHINE_PREDICTION_SCORE, {
+      score: prediction.scoreLabel,
+      taxon: prediction.taxonName ?? translate(STRING.VALUE_NOT_AVAILABLE),
+    })
+    const model = prediction.algorithmName
+      ? `\n${translate(STRING.BEST_MACHINE_PREDICTION_MODEL, {
+          algorithm: prediction.algorithmName,
+        })}`
+      : ''
+
+    return `${verifiedBy}\n\n${machinePrediction}${model}`
   }
 
   get determinationTaxon(): Taxon {
