@@ -3445,7 +3445,7 @@ class OccurrenceQuerySet(BaseQuerySet):
     def with_identifications(self):
         return self.prefetch_related(
             "identifications",
-            "identifications__taxon",
+            "identifications__taxon__parent",
             "identifications__user",
         )
 

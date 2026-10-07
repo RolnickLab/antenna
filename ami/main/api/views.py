@@ -1542,7 +1542,7 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         if project:
             qs = qs.filter(project=project)
         qs = qs.select_related(
-            "determination",
+            "determination__parent",
             "deployment",
             "event",
         )
