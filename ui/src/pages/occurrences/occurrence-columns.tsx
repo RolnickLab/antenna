@@ -71,7 +71,6 @@ export const columns = ({
         <DeterminationScore
           score={item.displayScore}
           scoreLabel={item.determinationScoreLabel}
-          machineScoreLabel={item.bestMachinePrediction?.scoreLabel}
           tooltip={item.displayScoreTooltip}
           verified={item.determinationVerified}
         />
