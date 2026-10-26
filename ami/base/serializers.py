@@ -8,7 +8,7 @@ from rest_framework import serializers
 from rest_framework.request import Request
 from rest_framework.reverse import reverse
 
-from .permissions import add_object_level_permissions
+from .permissions import add_object_level_permissions, get_permission_checker
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,7 @@ class DefaultSerializer(serializers.HyperlinkedModelSerializer):
             user=user,
             instance=instance,
             response_data=instance_data,
+            checker=get_permission_checker(request),
         )
 
     def to_representation(self, instance):

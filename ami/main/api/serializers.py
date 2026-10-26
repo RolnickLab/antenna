@@ -3,13 +3,12 @@ import datetime
 
 from django.db.models import QuerySet
 from drf_spectacular.utils import extend_schema_field
-from guardian.shortcuts import get_perms
 from rest_framework import serializers
 from rest_framework.fields import SkipField
 from rest_framework.request import Request
 
 from ami.base.fields import DateStringField
-from ami.base.permissions import add_m2m_object_permissions
+from ami.base.permissions import add_m2m_object_permissions, get_permission_checker, request_has_role
 from ami.base.serializers import (
     DefaultSerializer,
     MinimalNestedModelSerializer,
@@ -805,7 +804,7 @@ class TaxaListSerializer(DefaultSerializer):
     def get_permissions(self, instance, instance_data):
         # DRF's ListSerializer reuses one child instance across every row, and a
         # fresh serializer is built per request, so caching on `self` resolves
-        # the project and the member's permissions once per request, not per row.
+        # the active project once per request, not per row.
         request = self.context["request"]
         if not hasattr(self, "_active_project"):
             self._active_project = get_active_project(request=request)
@@ -813,9 +812,7 @@ class TaxaListSerializer(DefaultSerializer):
 
         project_perms = None
         if project and not request.user.is_superuser:
-            if not hasattr(self, "_project_perms"):
-                self._project_perms = set(get_perms(request.user, project))
-            project_perms = self._project_perms
+            project_perms = set(get_permission_checker(request).get_perms(project))
 
         return add_m2m_object_permissions(request.user, instance, project, instance_data, project_perms=project_perms)
 
@@ -1497,9 +1494,7 @@ class SourceImageCollectionSerializer(DefaultSerializer):
 
     def get_permissions(self, instance, instance_data):
         request: Request = self.context["request"]
-        user = request.user
-        project = instance.get_project()
-        permissions = get_perms(user, project)
+        permissions = instance.get_user_project_perms(request.user, get_permission_checker(request))
         source_image_collection_permissions = {
             perm.split("_")[0] for perm in permissions if perm.endswith("_sourceimagecollection")
         }
@@ -1532,10 +1527,11 @@ class OccurrenceIdentificationSerializer(DefaultSerializer):
         # If the user can delete an identification then return a delete permission
         request: Request = self.context["request"]
         user = request.user
-        project = instance.get_project()
         # Add delete permission if identification created by current user or user is a project manager
         permissions = set()
-        if instance.user == user or ProjectManager.has_role(user, project):
+        if (user.is_authenticated and instance.user_id == user.pk) or request_has_role(
+            request, ProjectManager, instance
+        ):
             permissions.add("delete")
         instance_data["user_permissions"] = list(permissions)
         return instance_data
@@ -1568,10 +1564,9 @@ class OccurrenceListSerializer(DefaultSerializer):
 
     def get_permissions(self, instance, instance_data):
         request: Request = self.context["request"]
-        user = request.user
-        project = instance.get_project()
         permissions = set()
-        if Project.Permissions.CREATE_IDENTIFICATION in get_perms(user, project):
+        project_perms = instance.get_user_project_perms(request.user, get_permission_checker(request))
+        if Project.Permissions.CREATE_IDENTIFICATION in project_perms:
             # check if the user has identification permissions on this project,
             # then add  update permission to response
             permissions.add("update")
