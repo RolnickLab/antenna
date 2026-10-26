@@ -207,6 +207,7 @@ class JobViewSet(DefaultViewSet, ProjectMixin):
     """
 
     queryset = Job.objects.select_related(
+        "project",
         "deployment",
         "pipeline",
         "source_image_collection",
