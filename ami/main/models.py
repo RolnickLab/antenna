@@ -11,6 +11,8 @@ import uuid
 from io import BytesIO
 from typing import Final, final  # noqa: F401
 
+import pgvector
+import pgvector.django
 import PIL.Image
 import pydantic
 from django.apps import apps
@@ -40,8 +42,10 @@ from ami.main.models_future.classifications import probabilities
 # models.* for compatibility with migrations existing before this change.
 from ami.main.models_future.enums import DEFAULT_RANKS, TaxonRank  # noqa: F401
 from ami.main.models_future.filters import (
+    build_created_or_updated_by_job_q,
     build_occurrence_default_filters_q,
     build_occurrence_score_threshold_q,
+    build_processed_by_algorithm_q,
     build_taxa_recursive_filter_q,
 )
 from ami.main.models_future.projects import ProjectSettingsMixin
@@ -69,7 +73,7 @@ from ami.utils.requests import get_apply_default_filters_flag, get_default_class
 
 if typing.TYPE_CHECKING:
     from ami.jobs.models import Job
-    from ami.ml.models import Pipeline, ProcessingService
+    from ami.ml.models import DetectionEmbedding, Pipeline, ProcessingService
 
 logger = logging.getLogger(__name__)
 
@@ -3252,6 +3256,7 @@ class Detection(BaseModel):
 
     # For type hints
     classifications: models.QuerySet["Classification"]
+    embeddings: models.QuerySet["DetectionEmbedding"]
     source_image_id: int
     detection_algorithm_id: int
 
@@ -3419,32 +3424,37 @@ class OccurrenceQuerySet(BaseQuerySet):
     def with_detections_count(self):
         return self.annotate(detections_count=models.Count("detections", distinct=True))
 
-    def _processed_by_algorithm_q(self, algorithm_ids) -> Exists:
-        """Subquery matching occurrences with any result from the given algorithms —
-        a detection made by one (detectors) or a classification from one (classifiers
-        and post-processing algorithms such as class masking or a size filter)."""
-        return Exists(
-            Detection.objects.filter(occurrence_id=OuterRef("pk")).filter(
-                models.Q(detection_algorithm__in=algorithm_ids)
-                | models.Q(classifications__algorithm__in=algorithm_ids)
-            )
+    def with_visual_similarity(self, seed_vector, algorithm_id: int):
+        """Annotate ``visual_distance``: the cosine distance from ``seed_vector`` to each occurrence's vector.
+
+        The occurrence's vector is its representative detection's (see
+        ``representative_embeddings``), from one algorithm only: distances between vectors of
+        different algorithms are meaningless. NULL for an occurrence without such a vector, so an
+        ascending ``nulls_last`` ordering puts the most similar first and vector-less ones last.
+        The distance is computed inside the subquery, so the aggregate annotations' GROUP BY
+        evaluates it once per occurrence rather than once per joined detection.
+        """
+        from ami.ml.embeddings.reader import representative_embeddings
+
+        nearest = (
+            representative_embeddings(OuterRef("pk"), algorithm_id)
+            .annotate(distance=pgvector.django.CosineDistance("vector", seed_vector))
+            .values("distance")[:1]
         )
+        return self.annotate(visual_distance=models.Subquery(nearest))
 
     def processed_by_algorithm(self, algorithm_ids) -> "OccurrenceQuerySet":
         """Occurrences with at least one result from the given algorithms.
 
-        Matches detectors through Detection.detection_algorithm and classifiers or
-        post-processing algorithms through their classifications, so every algorithm
-        listed by ``Algorithm.objects.used_in_project()`` can match here. The EXISTS
-        form returns each occurrence once; a join through
-        ``detections__classifications`` returns one row per matching result, which
-        inflates pagination counts and duplicates rows across pages.
+        Matches detectors through their detections, classifiers and post-processing algorithms
+        through their classifications or algorithm results, so every algorithm listed by
+        ``Algorithm.objects.used_in_project()`` can match here. See ``build_processed_by_algorithm_q``.
         """
-        return self.filter(self._processed_by_algorithm_q(algorithm_ids))
+        return self.filter(build_processed_by_algorithm_q(algorithm_ids))
 
     def not_processed_by_algorithm(self, algorithm_ids) -> "OccurrenceQuerySet":
         """Occurrences with no result from any of the given algorithms."""
-        return self.exclude(self._processed_by_algorithm_q(algorithm_ids))
+        return self.exclude(build_processed_by_algorithm_q(algorithm_ids))
 
     def created_or_updated_by_job(self, job_id: int) -> "OccurrenceQuerySet":
         """Occurrences created or updated by the given job.
@@ -3452,15 +3462,10 @@ class OccurrenceQuerySet(BaseQuerySet):
         An occurrence matches when the job created one of its detections, a classification
         on one of them, or an algorithm result for it, so several jobs can match the same occurrence.
 
-        Identifications are not matched: people make them, not jobs. EXISTS subqueries return
-        each occurrence once, where a join would return one row per matching result.
+        Identifications are not matched: people make them, not jobs. See
+        ``build_created_or_updated_by_job_q``.
         """
-        AlgorithmResult = apps.get_model("ml", "AlgorithmResult")
-        return self.filter(
-            Exists(Detection.objects.filter(occurrence=OuterRef("pk"), job_id=job_id))
-            | Exists(Classification.objects.filter(detection__occurrence=OuterRef("pk"), job_id=job_id))
-            | Exists(AlgorithmResult.objects.filter(occurrence=OuterRef("pk"), job_id=job_id))
-        )
+        return self.filter(build_created_or_updated_by_job_q(job_id))
 
     def with_timestamps(self):
         """
@@ -3640,7 +3645,9 @@ class OccurrenceQuerySet(BaseQuerySet):
 
         return qs
 
-    def apply_default_filters(self, project: Project | None = None, request: Request | None = None):
+    def apply_default_filters(
+        self, project: Project | None = None, request: Request | None = None, keep_pk: int | None = None
+    ):
         """
         Apply all default filters to occurrences based on project settings.
 
@@ -3650,6 +3657,8 @@ class OccurrenceQuerySet(BaseQuerySet):
         Args:
             project: The project whose default filters should be applied
             request: The request object (optional, used to check for apply_defaults=false)
+            keep_pk: An occurrence that stays in the result even when the defaults would hide it
+                (the seed of a similarity sort). Other filters still apply to it.
 
         Returns:
             Filtered queryset with both score and taxa filters applied
@@ -3670,6 +3679,8 @@ class OccurrenceQuerySet(BaseQuerySet):
 
         # Use build_occurrence_default_filters_q to get the combined filter and apply it
         filter_q = build_occurrence_default_filters_q(project, request, occurrence_accessor="")
+        if keep_pk is not None and filter_q:  # An empty Q would turn the "or" into a filter on the pk alone.
+            filter_q |= Q(pk=keep_pk)
         return self.filter(filter_q)
 
 

@@ -297,6 +297,11 @@ CACHES = {
 }
 REDIS_URL = env("REDIS_URL", default=None)
 
+# Feature vectors are several kilobytes per row and are rarely read twice, so the query cache would
+# fill Redis (which also holds async job state) with them. ``django_migrations`` is cachalot's default.
+# See docs/claude/reference/feature-vectors.md.
+CACHALOT_UNCACHABLE_TABLES = frozenset(("django_migrations", "ml_detectionembedding"))
+
 
 # Redis DB numbering convention:
 #   DB 0 = Django cache (REDIS_URL, used by django-redis CACHES above)
@@ -496,6 +501,10 @@ CELERY_BROKER_CONNECTION_MAX_RETRIES = None  # Retry forever
 # raw WSGI stream, bypassing request.body where Django enforces this limit.
 # nginx client_max_body_size is the hard cap for all request types.
 DATA_UPLOAD_MAX_MEMORY_SIZE = env.int("DJANGO_DATA_UPLOAD_MAX_MEMORY_MB", default=100) * 1024 * 1024
+
+# The occurrence list sorted by visual similarity computes one cosine distance per listed
+# occurrence, so a list longer than this is refused until the user narrows the filters.
+SIMILARITY_SORT_MAX_OCCURRENCES = env.int("SIMILARITY_SORT_MAX_OCCURRENCES", default=50_000)
 
 # django-rest-framework
 # -------------------------------------------------------------------------------

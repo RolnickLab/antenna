@@ -14,6 +14,7 @@ from django.db import models
 from django.utils.text import slugify
 
 from ami.base.models import BaseModel, BaseQuerySet
+from ami.ml.exceptions import PipelineNotConfigured
 
 
 @typing.final
@@ -161,23 +162,25 @@ class AlgorithmQuerySet(BaseQuerySet):
         """Algorithms that produced results in the project, whether or not their
         pipeline is still enabled there.
 
-        "Used" means owning actual output rows: classifiers and post-processing
-        algorithms are found through their classifications, detectors through their
-        detections (detectors never author a Classification). Superseded pipeline
-        versions and standalone post-processing algorithms therefore stay listed as
-        long as their results exist, while a configured-but-never-run algorithm does
-        not appear.
+        "Used" means owning actual output rows: classifiers and post-processing algorithms are found
+        through their classifications or algorithm results, detectors through their detections
+        (detectors never author a Classification), feature extractors through their feature vectors,
+        the same tables ``build_processed_by_algorithm_q`` searches. Superseded pipeline versions and
+        standalone post-processing algorithms therefore stay listed as long as their results exist,
+        while a configured-but-never-run algorithm does not appear.
 
-        Cost note (EXPLAIN-verified against a production copy): neither lookup can be
-        answered from an index, because neither table has a project column — project is
-        reachable only through source_image. Both sides scan, so the call costs roughly
-        0.1-0.6 s cold regardless of project size, growing with total table size.
-        Executes the two lookups immediately rather than lazily; the id lists are tiny
-        (one row per algorithm) and sorted so the SQL string, and therefore cachalot's
-        cache key, is stable. Making this index-fast requires a denormalised project
-        column on Classification/Detection.
+        Cost note (EXPLAIN-verified against a production copy): neither the classification nor the
+        detection lookup can be answered from an index, because neither table has a project column;
+        project is reachable only through source_image. Both sides scan, so the call costs roughly
+        0.1-0.6 s cold regardless of project size, growing with total table size. The
+        algorithm-result and feature-vector lookups use those tables' own project columns. Executes
+        the lookups immediately rather than lazily; the id lists are tiny (one row per algorithm)
+        and sorted so the SQL string, and therefore cachalot's cache key, is stable. Making this
+        index-fast requires a denormalised project column on Classification/Detection.
         """
         from ami.main.models import Classification, Detection
+        from ami.ml.models.algorithm_result import AlgorithmResult
+        from ami.ml.models.embedding import DetectionEmbedding
 
         # ``order_by()`` clears each model's default ordering before ``distinct()``;
         # otherwise the ordering columns widen the DISTINCT back to one row per result.
@@ -193,7 +196,19 @@ class AlgorithmQuerySet(BaseQuerySet):
             .values_list("detection_algorithm", flat=True)
             .distinct()
         )
-        ids = set(classifier_ids) | set(detector_ids)
+        result_ids = (
+            AlgorithmResult.objects.filter(project=project)
+            .order_by()
+            .values_list("algorithm_id", flat=True)
+            .distinct()
+        )
+        vector_ids = (
+            DetectionEmbedding.objects.filter(project=project)
+            .order_by()
+            .values_list("algorithm_id", flat=True)
+            .distinct()
+        )
+        ids = set(classifier_ids) | set(detector_ids) | set(result_ids) | set(vector_ids)
         ids.discard(None)  # detections without a detection_algorithm
         return self.filter(pk__in=sorted(ids))
 
@@ -260,6 +275,15 @@ class Algorithm(BaseModel):
         related_name="algorithms",
         default=None,
     )
+    embedding_dimensions = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text=(
+            "The length of the feature vectors this algorithm returns, as declared by its processing service and "
+            "recorded when the service first registers it. Vectors of any other length are refused, because vectors "
+            "of different lengths cannot be compared."
+        ),
+    )
 
     # api_base_url = models.URLField(blank=True)
     # api = models.CharField(max_length=255, blank=True)
@@ -311,3 +335,33 @@ class Algorithm(BaseModel):
             and (self.category_map.data is not None)
             and (len(self.category_map.data) > 0)
         )
+
+    @property
+    def writes_classifications(self) -> bool:
+        """Whether every detection this algorithm sees should get a classification from it."""
+        return self.task_type not in {*self.detection_task_types, AlgorithmTaskType.EMBEDDING}
+
+    @property
+    def writes_embeddings(self) -> bool:
+        """Whether every detection this algorithm sees should get a feature vector from it.
+
+        A declared vector length is the processing service's promise to send a vector for every detection,
+        whatever the algorithm's task type: a species classifier can also return its backbone's vectors.
+        """
+        return self.embedding_dimensions is not None
+
+
+def get_known_algorithm(algorithms_known: dict[str, Algorithm], key: str, role: str) -> Algorithm:
+    """The pipeline's registered algorithm with this key, for saving one of its results.
+
+    Raises ``PipelineNotConfigured`` when the processing service sent a result from an algorithm it
+    never declared in its /info endpoint. ``role`` names the kind of result in the message.
+    """
+    try:
+        return algorithms_known[key]
+    except KeyError as err:
+        raise PipelineNotConfigured(
+            f"{role} algorithm {key} is not a known algorithm. "
+            "The processing service must declare it in the /info endpoint. "
+            f"Known algorithms: {list(algorithms_known.keys())}"
+        ) from err
