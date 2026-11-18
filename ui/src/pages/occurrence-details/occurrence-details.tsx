@@ -1,7 +1,4 @@
-import {
-  BlueprintCollection,
-  BlueprintItem,
-} from 'components/blueprint-collection/blueprint-collection'
+import { CopyLinkButton } from 'components/copy-link-button/copy-link-button'
 import { TaxonDetails } from 'components/taxon-details/taxon-details'
 import { useOccurrenceHistory } from 'data-services/hooks/occurrences/useOccurrenceHistory'
 import { OccurrenceDetails as Occurrence } from 'data-services/models/occurrence-details'
@@ -16,7 +13,7 @@ import {
   InfoBlockFieldValue,
   Tabs,
 } from 'nova-ui-kit'
-import { useMemo, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { Helmet } from 'react-helmet-async'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { APP_ROUTES } from 'utils/constants'
@@ -32,6 +29,7 @@ import { MoreActions } from './more-actions/more-actions'
 import styles from './occurrence-details.module.scss'
 import { StatusLabel } from './status-label/status-label'
 import { SuggestId } from './suggest-id/suggest-id'
+import { FrameStrip } from './track/frame-strip'
 
 export const TABS = {
   FIELDS: 'fields',
@@ -41,10 +39,13 @@ export const TABS = {
 
 export const OccurrenceDetails = ({
   occurrence,
+  onNavigate,
   selectedTab,
   setSelectedTab,
 }: {
   occurrence: Occurrence
+  /** Called when a detection's link is followed, so a dialog around these details can close. */
+  onNavigate?: () => void
   selectedTab?: string
   setSelectedTab: (selectedTab?: string) => void
 }) => {
@@ -63,37 +64,6 @@ export const OccurrenceDetails = ({
     projectId,
   })
   const canUpdate = occurrence.userPermissions.includes(UserPermission.Update)
-
-  const blueprintItems = useMemo(
-    () =>
-      occurrence.detections.length
-        ? occurrence.detections
-            .map((id) => occurrence.getDetectionInfo(id))
-            .filter(
-              (item): item is BlueprintItem & { captureId: string } => !!item
-            )
-            .map((item) => ({
-              ...item,
-              to:
-                !occurrence.sessionId ||
-                pathname.includes(
-                  APP_ROUTES.SESSIONS({ projectId: projectId as string })
-                )
-                  ? undefined
-                  : getAppRoute({
-                      to: APP_ROUTES.SESSION_DETAILS({
-                        projectId: projectId as string,
-                        sessionId: occurrence.sessionId,
-                      }),
-                      filters: {
-                        occurrence: occurrence.id,
-                        capture: item.captureId,
-                      },
-                    }),
-            }))
-        : [],
-    [occurrence]
-  )
 
   const fields = [
     {
@@ -258,6 +228,14 @@ export const OccurrenceDetails = ({
                         />
                       </InfoBlockField>
                     ))}
+                    <InfoBlockField
+                      label={translate(STRING.FIELD_LABEL_OCCURRENCE_NUMBER)}
+                    >
+                      <div className="flex items-center gap-1">
+                        <InfoBlockFieldValue value={occurrence.id} />
+                        <CopyLinkButton value={window.location.href} />
+                      </div>
+                    </InfoBlockField>
                   </div>
                 </Tabs.Content>
                 <Tabs.Content value={TABS.IDENTIFICATION}>
@@ -297,11 +275,13 @@ export const OccurrenceDetails = ({
         </div>
         <div className={styles.blueprintWrapper}>
           <div className={styles.blueprintContainer}>
-            <BlueprintCollection showLicenseInfo={blueprintItems.length > 0}>
-              {blueprintItems.map((item) => (
-                <BlueprintItem key={item.id} item={item} />
-              ))}
-            </BlueprintCollection>
+            <FrameStrip
+              // Keyed so the open page does not carry over to the next occurrence.
+              key={occurrence.id}
+              occurrence={occurrence}
+              onNavigate={onNavigate}
+              projectId={projectId as string}
+            />
           </div>
         </div>
       </div>
