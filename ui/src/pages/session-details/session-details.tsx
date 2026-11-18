@@ -20,7 +20,9 @@ import { ReactZoomPanPinchRef } from 'react-zoom-pan-pinch'
 import { BreadcrumbContext } from 'utils/breadcrumbContext'
 import { STRING, translate } from 'utils/language'
 import { useUser } from 'utils/user/userContext'
+import { useUserPreferences } from 'utils/userPreferences/userPreferencesContext'
 import { ActivityPlot } from './activity-plot/lazy-activity-plot'
+import { OccurrenceTimelineMarkers } from './activity-plot/occurrence-timeline-markers'
 import { CaptureInfo } from './capture-info'
 import { CaptureNavigation } from './capture-navigation'
 import { Capture } from './capture/capture'
@@ -31,7 +33,7 @@ import { SessionInfo } from './session-info'
 import { SessionPlots } from './session-plots'
 import { StarButton } from './star-button'
 import { TimelineSlider } from './timeline-slider/timeline-slider'
-import { ViewSettings } from './view-settings'
+import { ViewSettings, ViewSettingsValues } from './view-settings'
 import { ZoomSettings } from './zoom-settings'
 
 const TABS = {
@@ -86,14 +88,30 @@ const Content = ({ session }: { session: SessionDetails }) => {
   // Settings
   const [poll, setPoll] = useState(false)
   const transformRef = useRef<ReactZoomPanPinchRef>(null)
-  const [settings, setSettings] = useState({
+  const [viewSettings, setViewSettings] = useState({
     defaultFilters: true,
     showDetections: true,
   })
+  // Kept per browser: a reviewer who wants the crops along a path wants them every visit.
+  const { userPreferences, setUserPreferences } = useUserPreferences()
+  const settings: ViewSettingsValues = {
+    ...viewSettings,
+    showPathCrops: !!userPreferences.showDetectionCrops,
+  }
+  const setSettings = ({ showPathCrops, ...rest }: ViewSettingsValues) => {
+    setViewSettings(rest)
+    if (showPathCrops !== settings.showPathCrops) {
+      setUserPreferences({
+        ...userPreferences,
+        showDetectionCrops: showPathCrops,
+      })
+    }
+  }
 
   // Data
   const { projectId } = useParams()
   const { user } = useUser()
+  const { activeOccurrences } = useActiveOccurrences()
   const { activeCaptureId, setActiveCaptureId } = useActiveCaptureId(
     session.firstCapture?.id
   )
@@ -165,10 +183,13 @@ const Content = ({ session }: { session: SessionDetails }) => {
         <div className="grow flex flex-col bg-background rounded-lg border border-border overflow-hidden md:rounded-xl">
           <div className="grow flex items-center justify-center bg-foreground">
             <Capture
+              captureDate={activeCapture?.date}
+              captureId={activeCaptureId}
               defaultFilters={settings.defaultFilters}
               detections={activeCapture?.detections ?? []}
               height={activeCapture?.height ?? session.firstCapture.height}
               showDetections={settings.showDetections}
+              showPathCrops={settings.showPathCrops}
               sources={
                 activeCapture
                   ? {
@@ -235,7 +256,16 @@ const Content = ({ session }: { session: SessionDetails }) => {
             session={session}
             setActiveCaptureId={setActiveCaptureId}
             timeline={timeline}
-          />
+          >
+            {activeOccurrences.length ? (
+              <OccurrenceTimelineMarkers
+                occurrenceIds={activeOccurrences}
+                session={session}
+                setActiveCaptureId={setActiveCaptureId}
+                timeline={timeline}
+              />
+            ) : null}
+          </ActivityPlot>
           <TimelineSlider
             activeCapture={activeCapture}
             session={session}
