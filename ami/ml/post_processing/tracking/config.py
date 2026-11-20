@@ -7,11 +7,12 @@ import pydantic
 
 from ami.base.model_references import model_reference
 
-# The defaults were measured by simulation on sessions with ground truth; they suit captures about 20 s apart.
-# See #1469.
+# The defaults are the setting that was reviewed by eye against expert-confirmed tracks on captures about
+# 20 s apart: equal weights for overlap, size and distance, a cutoff of 0.9, and the appearance terms below.
+# The appearance terms only act when a feature extractor or a species classifier is chosen. See #1469.
 COST_NOTE = (
-    "The defaults were chosen by simulation on captures taken about 20 seconds apart. Check the results "
-    "on projects that capture less often."
+    "The defaults were reviewed against expert-confirmed tracks on captures taken about 20 seconds apart. "
+    "Check the results on projects that capture less often."
 )
 
 
@@ -59,7 +60,7 @@ class TrackingConfig(pydantic.BaseModel):
     )
 
     cost_threshold: float = pydantic.Field(
-        1.0,
+        0.9,
         title="Cost cutoff",
         ge=0,
         description=(
@@ -69,11 +70,11 @@ class TrackingConfig(pydantic.BaseModel):
         ),
     )
     iou_weight: float = pydantic.Field(
-        2.0,
+        1.0,
         title="Overlap weight",
         ge=0,
         description=(
-            "How strongly poor overlap between two boxes raises the cost. 0 ignores overlap. The default of 2 "
+            "How strongly poor overlap between two boxes raises the cost. 0 ignores overlap. A higher value "
             "keeps apart two insects when one leaves and another lands on almost the same spot. " + COST_NOTE
         ),
     )
@@ -112,7 +113,7 @@ class TrackingConfig(pydantic.BaseModel):
         ),
     )
     appearance_min_similarity: float | None = pydantic.Field(
-        None,
+        0.47,
         title="Minimum similarity",
         ge=0,
         le=1,
@@ -131,7 +132,7 @@ class TrackingConfig(pydantic.BaseModel):
         ),
     )
     species_conflict_penalty: float = pydantic.Field(
-        0.0,
+        0.5,
         title="Penalty for unrelated labels",
         ge=0,
         description=(
@@ -148,7 +149,7 @@ class TrackingConfig(pydantic.BaseModel):
         description="A label below this score is too uncertain to count in the check for unrelated labels.",
     )
     crowding_reference_count: int | None = pydantic.Field(
-        None,
+        5,
         title="Crowding reference count",
         gt=0,
         description=(

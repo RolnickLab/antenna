@@ -23,16 +23,26 @@ def _config(**kwargs) -> TrackingConfig:
 
 
 class TestTrackingConfig(SimpleTestCase):
-    def test_defaults_weigh_overlap_double_with_every_limit_off_and_identified_sessions_tracked(self):
+    def test_defaults_weigh_the_box_terms_equally_with_every_limit_off_and_identified_sessions_tracked(self):
         config = _config()
         self.assertEqual(
             (config.cost_threshold, config.iou_weight, config.size_weight, config.distance_weight),
-            (1.0, 2.0, 1.0, 1.0),
+            (0.9, 1.0, 1.0, 1.0),
         )
         for name in ("min_iou", "min_size_ratio", "max_distance", "max_capture_interval_seconds"):
             self.assertIsNone(getattr(config, name), name)
         self.assertFalse(config.skip_if_human_identifications)
         self.assertTrue(config.require_fresh_event)
+
+    def test_default_appearance_values_wait_for_an_algorithm_to_be_chosen(self):
+        """The appearance defaults are set, but no algorithm is, so a default run compares boxes only."""
+        config = _config()
+        self.assertIsNone(config.feature_extraction_algorithm_id)
+        self.assertIsNone(config.species_label_algorithm_id)
+        self.assertEqual(
+            (config.appearance_min_similarity, config.species_conflict_penalty, config.crowding_reference_count),
+            (0.47, 0.5, 5),
+        )
 
     def test_exactly_one_scope(self):
         with self.assertRaises(pydantic.ValidationError):
@@ -65,8 +75,8 @@ class TestTrackingConfig(SimpleTestCase):
 class TestPairCost(SimpleTestCase):
     def test_default_cost_is_the_weighted_sum_of_the_three_terms(self):
         shifted = [150, 100, 250, 200]
-        # IoU with the +1 pixel convention: overlap 51x101, union 2*101*101 - 51*101. Overlap counts double.
-        expected = 2 * (1 - 51 * 101 / (2 * 101 * 101 - 51 * 101)) + 0.0 + 50 / DIAG
+        # IoU with the +1 pixel convention: overlap 51x101, union 2*101*101 - 51*101.
+        expected = (1 - 51 * 101 / (2 * 101 * 101 - 51 * 101)) + 0.0 + 50 / DIAG
         self.assertAlmostEqual(pair_cost(BOX, shifted, DIAG, _config()), expected)
 
     def test_identical_boxes_cost_nothing(self):
@@ -76,7 +86,9 @@ class TestPairCost(SimpleTestCase):
         shifted = [150, 100, 250, 200]
         base = pair_cost(BOX, shifted, DIAG, _config())
         no_overlap_term = pair_cost(BOX, shifted, DIAG, _config(iou_weight=0))
-        self.assertAlmostEqual(base - no_overlap_term, 2 * (1 - 51 * 101 / (2 * 101 * 101 - 51 * 101)))
+        self.assertAlmostEqual(base - no_overlap_term, 1 - 51 * 101 / (2 * 101 * 101 - 51 * 101))
+        doubled = pair_cost(BOX, shifted, DIAG, _config(iou_weight=2))
+        self.assertAlmostEqual(doubled - base, 1 - 51 * 101 / (2 * 101 * 101 - 51 * 101))
         self.assertAlmostEqual(pair_cost(BOX, shifted, DIAG, _config(distance_weight=2)), base + 50 / DIAG)
         smaller = [100, 100, 150, 150]
         self.assertAlmostEqual(
@@ -124,15 +136,14 @@ class TestIntervalLimit(SimpleTestCase):
 
 
 class TestAppearanceTerms(SimpleTestCase):
-    """The optional appearance terms change a cost only when their setting is turned on."""
+    """Each appearance term changes a cost only when its setting is on and its input is present."""
 
     SHIFTED = [110, 100, 210, 200]
 
-    def test_cost_is_unchanged_when_no_appearance_setting_is_on(self):
-        plain = pair_cost(BOX, self.SHIFTED, DIAG, _config())
-        self.assertEqual(
-            plain, pair_cost(BOX, self.SHIFTED, DIAG, _config(), unrelated_labels=True, detection_count=50)
-        )
+    def test_cost_is_unchanged_when_every_appearance_setting_is_off(self):
+        config = _config(species_conflict_penalty=0, crowding_reference_count=None)
+        plain = pair_cost(BOX, self.SHIFTED, DIAG, config)
+        self.assertEqual(plain, pair_cost(BOX, self.SHIFTED, DIAG, config, unrelated_labels=True, detection_count=50))
 
     def test_similarity_adds_one_minus_similarity_times_the_weight(self):
         plain = pair_cost(BOX, self.SHIFTED, DIAG, _config())
@@ -167,7 +178,7 @@ class TestAppearanceTerms(SimpleTestCase):
         self.assertEqual(crowding_multiplier(3, config), 1.0)
         self.assertEqual(crowding_multiplier(5, config), 1.0)
         self.assertGreater(crowding_multiplier(40, config), 1.0)
-        self.assertEqual(crowding_multiplier(40, _config()), 1.0)
+        self.assertEqual(crowding_multiplier(40, _config(crowding_reference_count=None)), 1.0)
 
     def test_select_links_prefers_the_detection_that_looks_the_same(self):
         # Detection 2 overlaps slightly better, but detection 3 has the same vector as detection 1.
