@@ -1,18 +1,16 @@
+import { CopyLinkButton } from 'components/copy-link-button/copy-link-button'
 import { SessionDetails } from 'data-services/models/session-details'
-import { InfoBlock } from 'nova-ui-kit'
+import { InfoBlock, InfoBlockField, InfoBlockFieldValue } from 'nova-ui-kit'
 import { useParams } from 'react-router-dom'
 import { APP_ROUTES } from 'utils/constants'
 import { getAppRoute } from 'utils/getAppRoute'
 import { STRING, translate } from 'utils/language'
+import { buildSessionLink } from './hooks/session-links'
 
 export const SessionInfo = ({ session }: { session: SessionDetails }) => {
   const { projectId } = useParams()
 
   const fields = [
-    {
-      label: translate(STRING.FIELD_LABEL_ID),
-      value: session.id,
-    },
     {
       label: translate(STRING.FIELD_LABEL_DEPLOYMENT),
       value: session.deploymentLabel,
@@ -59,5 +57,15 @@ export const SessionInfo = ({ session }: { session: SessionDetails }) => {
       : []),
   ]
 
-  return <InfoBlock fields={fields} />
+  return (
+    <div className="grid gap-6">
+      <InfoBlockField label={translate(STRING.FIELD_LABEL_SESSION_ID)}>
+        <div className="flex items-center gap-1.5">
+          <InfoBlockFieldValue value={session.id} />
+          <CopyLinkButton value={buildSessionLink(window.location.href)} />
+        </div>
+      </InfoBlockField>
+      <InfoBlock fields={fields} />
+    </div>
+  )
 }

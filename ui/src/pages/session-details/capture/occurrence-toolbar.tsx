@@ -6,7 +6,7 @@ import { Button } from 'nova-ui-kit'
 import { ReactNode } from 'react'
 import { getFormatedTimeString } from 'utils/date/getFormatedTimeString/getFormatedTimeString'
 import { STRING, translate } from 'utils/language'
-import { buildDetectionLink } from '../hooks/useActiveDetection'
+import { buildDetectionLink, buildOccurrenceLink } from '../hooks/session-links'
 
 export interface ToolbarOccurrence {
   /** Detections in the occurrence, when the capture says; unknown until the path loads. */
@@ -44,6 +44,7 @@ const IdRow = ({
  * identifiers, and a button that draws its path across the capture.
  */
 export const OccurrenceToolbar = ({
+  captureId,
   detectionId,
   isLoadingPath,
   occurrence,
@@ -55,6 +56,8 @@ export const OccurrenceToolbar = ({
   pathError,
   shownFrames,
 }: {
+  /** The capture being viewed, which the copied links open on. */
+  captureId?: string
   /** The detection this panel is anchored to, on the capture being viewed. */
   detectionId?: string
   isLoadingPath?: boolean
@@ -182,17 +185,26 @@ export const OccurrenceToolbar = ({
         <IdRow
           label={translate(STRING.FIELD_LABEL_OCCURRENCE_NUMBER)}
           value={occurrence.id}
-        />
+        >
+          <CopyLinkButton
+            value={buildOccurrenceLink(window.location.href, {
+              captureId,
+              occurrenceId: occurrence.id,
+            })}
+          />
+        </IdRow>
 
         {detectionId ? (
           <IdRow
             label={translate(STRING.FIELD_LABEL_DETECTION_ID)}
             value={detectionId}
           >
-            {/* A detection keeps its id through every merge and split, so this link
-                still finds the box after the occurrence it belongs to has changed. */}
             <CopyLinkButton
-              value={buildDetectionLink(window.location.href, detectionId)}
+              value={buildDetectionLink(window.location.href, {
+                captureId,
+                detectionId,
+                occurrenceId: occurrence.id,
+              })}
             />
           </IdRow>
         ) : null}

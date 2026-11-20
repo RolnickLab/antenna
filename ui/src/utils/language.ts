@@ -438,6 +438,7 @@ export enum STRING {
   ENTITY_TYPE_OCCURRENCE,
   FIELD_LABEL_DETECTION_ID,
   FIELD_LABEL_OCCURRENCE_NUMBER,
+  FIELD_LABEL_SESSION_ID,
   SHOW_PATH_CROPS,
   TIMELINE_ACTIVITY_DESCRIPTION,
   TIMELINE_ACTIVITY_LABEL,
@@ -995,6 +996,7 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.ENTITY_TYPE_OCCURRENCE]: 'occurrence',
   [STRING.FIELD_LABEL_DETECTION_ID]: 'Detection ID',
   [STRING.FIELD_LABEL_OCCURRENCE_NUMBER]: 'Occurrence ID',
+  [STRING.FIELD_LABEL_SESSION_ID]: 'Session ID',
   [STRING.SHOW_PATH_CROPS]: 'Show crops in path',
   [STRING.TIMELINE_ACTIVITY_DESCRIPTION]:
     'Captures and average detections through the session. Use the capture time slider to move between captures.',

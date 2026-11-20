@@ -1,6 +1,7 @@
 import { useSearchParams } from 'react-router-dom'
+import { SEARCH_PARAMS } from './search-params'
 
-const SEARCH_PARAM_KEY = 'capture'
+const SEARCH_PARAM_KEY = SEARCH_PARAMS.CAPTURE
 
 export const useActiveCaptureId = (defaultValue?: string) => {
   const [searchParams, setSearchParams] = useSearchParams()

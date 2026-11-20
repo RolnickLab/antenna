@@ -20,6 +20,7 @@ import { STRING, translate } from 'utils/language'
 import { useActiveCaptureId } from '../hooks/useActiveCapture'
 import { useActiveDetection } from '../hooks/useActiveDetection'
 import { useActiveOccurrences } from '../hooks/useActiveOccurrences'
+import { useOpenOccurrence } from '../hooks/useOpenOccurrence'
 import { BoxStyle, bboxToPercentStyle } from './bbox'
 import { CaptureGhostTrail } from './capture-ghost-trail'
 import styles from './capture.module.scss'
@@ -281,6 +282,7 @@ export const Capture = ({
             ) : null}
             <CaptureDetections
               boxStyles={boxStyles}
+              captureId={captureId}
               defaultFilters={defaultFilters}
               detections={detections}
               isLoadingPath={isLoadingPath}
@@ -376,6 +378,7 @@ const getBoxLabel = (detection: CaptureDetection) =>
 
 const CaptureDetections = ({
   boxStyles,
+  captureId,
   defaultFilters,
   detections,
   isLoadingPath,
@@ -388,6 +391,7 @@ const CaptureDetections = ({
   shownFrames,
 }: {
   boxStyles: { [key: number]: BoxStyle }
+  captureId?: string
   defaultFilters: boolean
   detections: CaptureDetection[]
   isLoadingPath?: boolean
@@ -399,7 +403,10 @@ const CaptureDetections = ({
   showDetections?: boolean
   shownFrames?: number
 }) => {
-  const [activeOccurrence, setActiveOccurrence] = useState<string>()
+  const {
+    openOccurrenceId: activeOccurrence,
+    setOpenOccurrenceId: setActiveOccurrence,
+  } = useOpenOccurrence()
   // Selected occurrences whose panel was closed with Escape; they stay selected.
   const [dismissedToolbars, setDismissedToolbars] = useState<string[]>([])
   const [hoveredBox, setHoveredBox] = useState<string>()
@@ -574,6 +581,7 @@ const CaptureDetections = ({
                   side="bottom"
                 >
                   <OccurrenceToolbar
+                    captureId={captureId}
                     detectionId={detection.id}
                     isLoadingPath={isLoadingPath && isPathOccurrence}
                     occurrence={{

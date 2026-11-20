@@ -1,7 +1,8 @@
 import { useCallback } from 'react'
 import { useSearchParams } from 'react-router-dom'
+import { SEARCH_PARAMS } from './search-params'
 
-const SEARCH_PARAM_KEY = 'occurrence'
+const SEARCH_PARAM_KEY = SEARCH_PARAMS.OCCURRENCE
 
 export const useActiveOccurrences = () => {
   const [searchParams, setSearchParams] = useSearchParams()
