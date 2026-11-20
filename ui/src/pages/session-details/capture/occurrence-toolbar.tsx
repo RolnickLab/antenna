@@ -1,16 +1,22 @@
 import { CopyLinkButton } from 'components/copy-link-button/copy-link-button'
 import { DeterminationScore } from 'components/determination-score'
+import { useOccurrencePath } from 'data-services/hooks/occurrences/useOccurrencePath'
 import { PathFrame } from 'data-services/models/occurrence-path'
 import { Loader2Icon, RouteIcon, XIcon } from 'lucide-react'
 import { Button } from 'nova-ui-kit'
-import { ReactNode } from 'react'
+import { ReactNode, useEffect, useState } from 'react'
 import { getFormatedTimeString } from 'utils/date/getFormatedTimeString/getFormatedTimeString'
 import { STRING, translate } from 'utils/language'
 import { buildDetectionLink, buildOccurrenceLink } from '../hooks/session-links'
+import { summarizePath } from './path-summary'
+
+/**
+ * How long the panel stays open before it asks for the occurrence's detections, so
+ * that sweeping the pointer across a busy capture does not request every occurrence.
+ */
+const SUMMARY_DELAY_MS = 250
 
 export interface ToolbarOccurrence {
-  /** Detections in the occurrence, when the capture says; unknown until the path loads. */
-  frameCount?: number
   id: string
   label: string
   score: number
@@ -39,9 +45,34 @@ const IdRow = ({
   </div>
 )
 
+/** When the occurrence was seen and in how many detections, as one line. */
+const describeSummary = (frames: PathFrame[]) => {
+  const { count, end, start } = summarizePath(frames)
+  const framesLabel = describeFrames(count)
+
+  if (!start || !end) {
+    return framesLabel
+  }
+
+  const startLabel = getFormatedTimeString({ date: start })
+  const endLabel = getFormatedTimeString({ date: end })
+
+  return startLabel === endLabel
+    ? translate(STRING.TRACK_PATH_TIME, {
+        frames: framesLabel,
+        time: startLabel,
+      })
+    : translate(STRING.TRACK_PATH_RANGE, {
+        end: endLabel,
+        frames: framesLabel,
+        start: startLabel,
+      })
+}
+
 /**
  * The summary anchored under a selected occurrence's box: its name and score, its
- * identifiers, and a button that draws its path across the capture.
+ * identifiers, when it was seen and in how many detections, and a button that draws
+ * its path across the capture when it has more than one detection.
  */
 export const OccurrenceToolbar = ({
   captureId,
@@ -74,34 +105,25 @@ export const OccurrenceToolbar = ({
   shownFrames?: number
 }) => {
   const pathShown = !!path?.length
-  const frameCount = path?.length ?? occurrence.frameCount
-  const singleFrame = frameCount !== undefined && frameCount <= 1
 
-  const subtitle = () => {
-    if (!pathShown) {
-      if (frameCount === undefined) {
-        return undefined
-      }
+  // The capture names the occurrence of each box but not its other detections, so the
+  // panel asks for them itself. The path hook keeps the answer, which a later "show
+  // path" then draws without another request.
+  const [summaryWanted, setSummaryWanted] = useState(false)
+  useEffect(() => {
+    const timer = setTimeout(() => setSummaryWanted(true), SUMMARY_DELAY_MS)
 
-      return singleFrame
-        ? translate(STRING.TRACK_SINGLE_FRAME_NO_PATH)
-        : describeFrames(frameCount)
-    }
+    return () => clearTimeout(timer)
+  }, [])
+  const { path: summaryPath, error: summaryError } = useOccurrencePath(
+    occurrence.id,
+    summaryWanted
+  )
+  const frames = path ?? summaryPath
+  const failed = !frames && !isLoadingPath && (!!pathError || !!summaryError)
 
-    const times = path
-      .map((frame) => frame.timestamp)
-      .filter((timestamp): timestamp is Date => !!timestamp)
-
-    if (!times.length) {
-      return describeFrames(path.length)
-    }
-
-    return translate(STRING.TRACK_PATH_RANGE, {
-      end: getFormatedTimeString({ date: times[times.length - 1] }),
-      frames: describeFrames(path.length),
-      start: getFormatedTimeString({ date: times[0] }),
-    })
-  }
+  // Without a count the button is offered only after a failed request, which it retries.
+  const canShowPath = !pathShown && (frames ? frames.length > 1 : failed)
 
   const actions = [
     pathShown ? (
@@ -109,8 +131,7 @@ export const OccurrenceToolbar = ({
         <span>{translate(STRING.TRACK_HIDE_PATH)}</span>
       </Button>
     ) : null,
-    // A single detection has no path to draw, and the subtitle says so.
-    !pathShown && !singleFrame ? (
+    canShowPath ? (
       <Button
         disabled={isLoadingPath}
         key="show"
@@ -156,32 +177,14 @@ export const OccurrenceToolbar = ({
           ) : null}
         </div>
 
-        <div className="flex items-center gap-2">
-          <DeterminationScore
-            score={occurrence.score}
-            scoreLabel={occurrence.scoreLabel}
-            verified={occurrence.score === 1}
-          />
-          <span className="body-small text-muted-foreground">{subtitle()}</span>
-        </div>
+        <DeterminationScore
+          score={occurrence.score}
+          scoreLabel={occurrence.scoreLabel}
+          verified={occurrence.score === 1}
+        />
       </div>
 
       <div className="flex flex-col gap-0.5 body-small text-muted-foreground">
-        {shownFrames !== undefined && path && shownFrames < path.length ? (
-          <span>
-            {translate(STRING.TRACK_SHOWING_PART_OF_PATH, {
-              shown: shownFrames,
-              total: path.length,
-            })}
-          </span>
-        ) : null}
-
-        {pathError && !pathShown && !isLoadingPath ? (
-          <span className="text-destructive" role="alert">
-            {translate(STRING.TRACK_PATH_ERROR)}
-          </span>
-        ) : null}
-
         <IdRow
           label={translate(STRING.FIELD_LABEL_OCCURRENCE_NUMBER)}
           value={occurrence.id}
@@ -210,11 +213,33 @@ export const OccurrenceToolbar = ({
         ) : null}
       </div>
 
-      {actions.length ? (
-        <div className="flex flex-wrap items-center gap-1 pt-2 border-t border-border">
-          {actions}
-        </div>
-      ) : null}
+      <div className="flex flex-col gap-1 pt-2 border-t border-border body-small text-muted-foreground">
+        {frames ? (
+          <span>{describeSummary(frames)}</span>
+        ) : failed ? (
+          <span className="text-destructive" role="alert">
+            {translate(STRING.TRACK_PATH_ERROR)}
+          </span>
+        ) : (
+          <Loader2Icon
+            aria-label={translate(STRING.LOADING_DATA)}
+            className="w-4 h-4 animate-spin"
+          />
+        )}
+
+        {shownFrames !== undefined && path && shownFrames < path.length ? (
+          <span>
+            {translate(STRING.TRACK_SHOWING_PART_OF_PATH, {
+              shown: shownFrames,
+              total: path.length,
+            })}
+          </span>
+        ) : null}
+
+        {actions.length ? (
+          <div className="flex flex-wrap items-center gap-1">{actions}</div>
+        ) : null}
+      </div>
     </div>
   )
 }

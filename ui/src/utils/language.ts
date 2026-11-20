@@ -475,6 +475,7 @@ export enum STRING {
   TRACK_PATH_ERROR,
   TRACK_PATH_GO_TO_FRAME,
   TRACK_PATH_RANGE,
+  TRACK_PATH_TIME,
   TRACK_PATH_STATUS_ERROR,
   TRACK_PATH_STATUS_LOADING,
   TRACK_PATH_STATUS_SHOWN,
@@ -490,7 +491,6 @@ export enum STRING {
   TRACK_REST_TITLE,
   TRACK_SHOWING_PART_OF_PATH,
   TRACK_SHOW_PATH,
-  TRACK_SINGLE_FRAME_NO_PATH,
   TRACK_FRAMES_PAGE_EARLIER,
   TRACK_FRAMES_PAGE_FIRST,
   TRACK_FRAMES_PAGE_LAST,
@@ -1037,6 +1037,7 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.TRACK_PATH_ERROR]: 'Could not load the path',
   [STRING.TRACK_PATH_GO_TO_FRAME]: 'Go to detection at {{time}}',
   [STRING.TRACK_PATH_RANGE]: '{{start}}–{{end}} · {{frames}}',
+  [STRING.TRACK_PATH_TIME]: '{{time}} · {{frames}}',
   [STRING.TRACK_PATH_STATUS_ERROR]:
     'Could not load the path for occurrence #{{id}}',
   [STRING.TRACK_PATH_STATUS_LOADING]: 'Loading path for occurrence #{{id}}',
@@ -1054,7 +1055,6 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.TRACK_SHOWING_PART_OF_PATH]:
     'Showing {{shown}} of {{total}} detections',
   [STRING.TRACK_SHOW_PATH]: 'Show path',
-  [STRING.TRACK_SINGLE_FRAME_NO_PATH]: 'No path — one detection only',
   [STRING.TRACK_FRAMES_PAGE_EARLIER]: 'Earlier detections',
   [STRING.TRACK_FRAMES_PAGE_FIRST]: 'First detections of the occurrence',
   [STRING.TRACK_FRAMES_PAGE_LAST]: 'Last detections of the occurrence',
