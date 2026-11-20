@@ -2,16 +2,64 @@
 
 Nothing here touches Django or the database. Detections are passed as ``(id, bbox)`` pairs and
 links come back as ``(id, next_id, cost)`` tuples, so the rules can be tested without models.
+How detections look is passed separately, as an ``Appearance`` keyed by detection id.
 """
 
+import dataclasses
 import datetime
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+
+import numpy as np
 
 from .config import TrackingConfig
 
 BBox = Sequence[float]
 Link = tuple[int, int, float]
+
+
+@dataclasses.dataclass(frozen=True)
+class TopLabel:
+    """A detection's best label from one classifier, with the ids of that taxon's ancestors."""
+
+    taxon_id: int
+    score: float
+    ancestor_ids: frozenset[int] = frozenset()
+
+
+@dataclasses.dataclass(frozen=True)
+class Appearance:
+    """What is known about how detections look, keyed by detection id. A detection may be missing from either."""
+
+    vectors: Mapping[int, Sequence[float]] = dataclasses.field(default_factory=dict)
+    labels: Mapping[int, TopLabel] = dataclasses.field(default_factory=dict)
+
+
+def cosine_similarity(v1: Sequence[float], v2: Sequence[float]) -> float:
+    """Cosine similarity of two feature vectors, limited to 0..1."""
+    a = np.asarray(v1, dtype=float)
+    b = np.asarray(v2, dtype=float)
+    if a.shape != b.shape:
+        # Vectors of different lengths come from different extractors and are not comparable.
+        raise ValueError(f"Cannot compare vectors of shapes {a.shape} and {b.shape}")
+    norm = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return float(np.clip(np.dot(a, b) / norm, 0.0, 1.0)) if norm > 0 else 0.0
+
+
+def labels_conflict(first: TopLabel | None, second: TopLabel | None, min_score: float) -> bool:
+    """Do two confident labels name unrelated taxa? A missing or low-scoring label never conflicts."""
+    if first is None or second is None or first.score < min_score or second.score < min_score:
+        return False
+    if first.taxon_id == second.taxon_id:
+        return False
+    return first.taxon_id not in second.ancestor_ids and second.taxon_id not in first.ancestor_ids
+
+
+def crowding_multiplier(detection_count: int, config: TrackingConfig) -> float:
+    """How much the distance term grows on a crowded capture; 1.0 when the scaling is off."""
+    if config.crowding_reference_count is None:
+        return 1.0
+    return max(1.0, math.log1p(detection_count) / math.log1p(config.crowding_reference_count))
 
 
 def iou(bb1, bb2) -> float:
@@ -45,11 +93,22 @@ def image_diagonal(width: int, height: int) -> int:
     return int(math.ceil(math.sqrt(width**2 + height**2)))
 
 
-def pair_cost(bb1, bb2, diag: float, config: TrackingConfig) -> float | None:
+def pair_cost(
+    bb1,
+    bb2,
+    diag: float,
+    config: TrackingConfig,
+    *,
+    similarity: float | None = None,
+    unrelated_labels: bool = False,
+    detection_count: int = 0,
+) -> float | None:
     """Matching cost between two detections; lower means more likely the same insect.
 
     Returns None when the pair fails an enabled limit, so it is never a candidate however
-    low its cost. With default weights the cost is the plain sum of the three terms.
+    low its cost. ``similarity`` is the cosine similarity of the two feature vectors, or None when
+    either detection has no vector; the pair is then compared on its boxes alone and the similarity
+    limit does not apply. ``detection_count`` is the larger number of detections in the two captures.
     """
     overlap = iou(bb1, bb2)
     size_ratio = box_ratio(bb1, bb2)
@@ -60,9 +119,22 @@ def pair_cost(bb1, bb2, diag: float, config: TrackingConfig) -> float | None:
         return None
     if config.max_distance is not None and distance > config.max_distance:
         return None
-    return (
-        config.iou_weight * (1 - overlap) + config.size_weight * (1 - size_ratio) + config.distance_weight * distance
+    if (
+        similarity is not None
+        and config.appearance_min_similarity is not None
+        and similarity < config.appearance_min_similarity
+    ):
+        return None
+    cost = (
+        config.iou_weight * (1 - overlap)
+        + config.size_weight * (1 - size_ratio)
+        + config.distance_weight * crowding_multiplier(detection_count, config) * distance
     )
+    if similarity is not None:
+        cost += config.appearance_weight * (1 - similarity)
+    if unrelated_labels:
+        cost += config.species_conflict_penalty
+    return cost
 
 
 def captures_too_far_apart(
@@ -81,17 +153,36 @@ def select_links(
     next_detections: Sequence[tuple[int, BBox]],
     diag: float,
     config: TrackingConfig,
+    appearance: Appearance | None = None,
+    detection_count: int | None = None,
 ) -> list[Link]:
     """The links to make between two adjacent captures, lowest cost first.
 
     Each detection is an ``(id, bbox)`` pair. A pair is a candidate when it passes every enabled limit
     and its cost is below the cutoff. Candidates are taken lowest cost first, and each detection is
-    linked at most once on either side.
+    linked at most once on either side. ``appearance`` adds the feature vectors and labels to compare;
+    ``detection_count`` is the larger number of detections in the two captures, and defaults to the
+    larger of the two lists given.
     """
+    appearance = appearance or Appearance()
+    if detection_count is None:
+        detection_count = max(len(current_detections), len(next_detections))
     candidates: list[Link] = []
     for det_id, det_box in current_detections:
+        vector, label = appearance.vectors.get(det_id), appearance.labels.get(det_id)
         for next_id, next_box in next_detections:
-            cost = pair_cost(det_box, next_box, diag, config)
+            next_vector = appearance.vectors.get(next_id)
+            cost = pair_cost(
+                det_box,
+                next_box,
+                diag,
+                config,
+                similarity=(None if vector is None or next_vector is None else cosine_similarity(vector, next_vector)),
+                unrelated_labels=labels_conflict(
+                    label, appearance.labels.get(next_id), config.species_conflict_min_score
+                ),
+                detection_count=detection_count,
+            )
             if cost is not None and cost < config.cost_threshold:
                 candidates.append((det_id, next_id, cost))
 

@@ -31,7 +31,7 @@ from ami.ml.post_processing.base import BasePostProcessingTask
 
 from .chains import MergeGroup, merge_groups
 from .config import TrackingConfig
-from .matching import captures_too_far_apart, image_diagonal, select_links
+from .matching import Appearance, TopLabel, captures_too_far_apart, image_diagonal, select_links
 from .results import TrackingResultData
 from .sessions import lock_sessions
 from .stats import Label, occurrence_figures
@@ -116,6 +116,7 @@ def iter_transition_links(
     detections_by_capture: dict[int, list[Detection]],
     config: TrackingConfig,
     logger: logging.Logger,
+    appearance: Appearance | None = None,
 ) -> Iterator[list[Link] | None]:
     """Yield the proposed links for each pair of consecutive captures, in order, saving nothing.
 
@@ -133,13 +134,61 @@ def iter_transition_links(
             logger.warning(f"Capture {cur.pk} has no dimensions; not comparing it with the next capture.")
             yield None
             continue
+        current, following = detections_by_capture.get(cur.pk, []), detections_by_capture.get(nxt.pk, [])
         links = select_links(
-            [(d.pk, d.bbox) for d in detections_by_capture.get(cur.pk, []) if d.next_detection_id is None],
-            [(d.pk, d.bbox) for d in detections_by_capture.get(nxt.pk, []) if not d.has_previous],
+            [(d.pk, d.bbox) for d in current if d.next_detection_id is None],
+            [(d.pk, d.bbox) for d in following if not d.has_previous],
             image_diagonal(cur.width, cur.height),
             config,
+            appearance,
+            # Crowding counts every detection on the two captures, linked or not.
+            detection_count=max(len(current), len(following)),
         )
         yield list(links)
+
+
+def load_appearance(detection_ids: Sequence[int], config: TrackingConfig) -> Appearance | None:
+    """The feature vectors and best labels the settings ask to compare, or None when they ask for neither.
+
+    Vectors come from the chosen feature extractor only, because vectors from different algorithms are
+    not comparable. A label is a detection's highest-scoring classification from the chosen classifier.
+    """
+    # Imported here because ami.ml.models.embedding imports ami.main.models at load time.
+    from ami.main.models import Taxon
+    from ami.ml.models.embedding import DetectionEmbedding
+
+    vectors: dict[int, typing.Any] = {}
+    if config.feature_extraction_algorithm_id is not None:
+        rows = DetectionEmbedding.objects.for_algorithm(config.feature_extraction_algorithm_id).filter(
+            detection_id__in=detection_ids
+        )
+        vectors = dict(rows.values_list("detection_id", "vector"))
+    labels: dict[int, TopLabel] = {}
+    if config.species_label_algorithm_id is not None and config.species_conflict_penalty > 0:
+        best: dict[int, tuple[int, float]] = {}
+        rows = (
+            Classification.objects.filter(
+                detection_id__in=detection_ids,
+                algorithm_id=config.species_label_algorithm_id,
+                taxon_id__isnull=False,
+                score__isnull=False,
+            )
+            .order_by("detection_id", "-score", "-pk")
+            .values_list("detection_id", "taxon_id", "score")
+        )
+        for detection_id, taxon_id, score in rows:
+            best.setdefault(detection_id, (taxon_id, score))
+        ancestors = {
+            taxon_id: frozenset(int(parent.id) for parent in parents or [])
+            for taxon_id, parents in Taxon.objects.filter(pk__in={t for t, _ in best.values()}).values_list(
+                "pk", "parents_json"
+            )
+        }
+        labels = {
+            detection_id: TopLabel(taxon_id, score, ancestors.get(taxon_id, frozenset()))
+            for detection_id, (taxon_id, score) in best.items()
+        }
+    return Appearance(vectors=vectors, labels=labels) if vectors or labels else None
 
 
 def session_detections(source_images: Sequence[SourceImage], detection_algorithm_id: int | None) -> list[Detection]:
@@ -184,7 +233,10 @@ def plan_session_links(
     transitions = len(source_images) - 1
     links: list[Link] = []
     without_dimensions = 0
-    for i, proposed in enumerate(iter_transition_links(source_images, detections_by_capture, config, logger)):
+    appearance = load_appearance([d.pk for d in detections], config)
+    for i, proposed in enumerate(
+        iter_transition_links(source_images, detections_by_capture, config, logger, appearance)
+    ):
         if proposed is None:
             without_dimensions += 1
         else:

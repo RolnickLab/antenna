@@ -4,7 +4,15 @@ import pydantic
 from django.test import SimpleTestCase
 
 from ami.ml.post_processing.tracking.config import TrackingConfig
-from ami.ml.post_processing.tracking.matching import captures_too_far_apart, pair_cost, select_links
+from ami.ml.post_processing.tracking.matching import (
+    Appearance,
+    TopLabel,
+    captures_too_far_apart,
+    crowding_multiplier,
+    labels_conflict,
+    pair_cost,
+    select_links,
+)
 
 BOX = [100, 100, 200, 200]
 DIAG = 1000 * 2**0.5
@@ -113,3 +121,63 @@ class TestIntervalLimit(SimpleTestCase):
         self.assertFalse(captures_too_far_apart(first, near, config))
         self.assertTrue(captures_too_far_apart(first, far, config))
         self.assertTrue(captures_too_far_apart(first, None, config))
+
+
+class TestAppearanceTerms(SimpleTestCase):
+    """The optional appearance terms change a cost only when their setting is turned on."""
+
+    SHIFTED = [110, 100, 210, 200]
+
+    def test_cost_is_unchanged_when_no_appearance_setting_is_on(self):
+        plain = pair_cost(BOX, self.SHIFTED, DIAG, _config())
+        self.assertEqual(
+            plain, pair_cost(BOX, self.SHIFTED, DIAG, _config(), unrelated_labels=True, detection_count=50)
+        )
+
+    def test_similarity_adds_one_minus_similarity_times_the_weight(self):
+        plain = pair_cost(BOX, self.SHIFTED, DIAG, _config())
+        cost = pair_cost(BOX, self.SHIFTED, DIAG, _config(appearance_weight=2.0), similarity=0.75)
+        self.assertAlmostEqual(cost, plain + 0.5)
+
+    def test_pair_below_the_minimum_similarity_is_never_a_candidate(self):
+        config = _config(appearance_min_similarity=0.47, cost_threshold=99)
+        self.assertIsNone(pair_cost(BOX, BOX, DIAG, config, similarity=0.46))
+        self.assertIsNotNone(pair_cost(BOX, BOX, DIAG, config, similarity=0.47))
+        # A pair with a missing vector is compared on its boxes alone.
+        self.assertIsNotNone(pair_cost(BOX, BOX, DIAG, config, similarity=None))
+
+    def test_unrelated_labels_add_the_penalty(self):
+        config = _config(species_conflict_penalty=0.5)
+        plain = pair_cost(BOX, self.SHIFTED, DIAG, config)
+        self.assertAlmostEqual(pair_cost(BOX, self.SHIFTED, DIAG, config, unrelated_labels=True), plain + 0.5)
+
+    def test_labels_conflict_only_when_both_are_confident_and_unrelated(self):
+        moth = TopLabel(taxon_id=10, score=0.9, ancestor_ids=frozenset({1, 2}))
+        other = TopLabel(taxon_id=20, score=0.9, ancestor_ids=frozenset({1, 3}))
+        genus = TopLabel(taxon_id=2, score=0.9, ancestor_ids=frozenset({1}))
+        unsure = TopLabel(taxon_id=20, score=0.1, ancestor_ids=frozenset({1, 3}))
+        self.assertTrue(labels_conflict(moth, other, 0.2))
+        self.assertFalse(labels_conflict(moth, moth, 0.2))
+        self.assertFalse(labels_conflict(moth, genus, 0.2))
+        self.assertFalse(labels_conflict(moth, unsure, 0.2))
+        self.assertFalse(labels_conflict(moth, None, 0.2))
+
+    def test_crowding_raises_the_distance_term_only_above_the_reference_count(self):
+        config = _config(crowding_reference_count=5)
+        self.assertEqual(crowding_multiplier(3, config), 1.0)
+        self.assertEqual(crowding_multiplier(5, config), 1.0)
+        self.assertGreater(crowding_multiplier(40, config), 1.0)
+        self.assertEqual(crowding_multiplier(40, _config()), 1.0)
+
+    def test_select_links_prefers_the_detection_that_looks_the_same(self):
+        # Detection 2 overlaps slightly better, but detection 3 has the same vector as detection 1.
+        near, alike = [102, 100, 202, 200], [106, 100, 206, 200]
+        appearance = Appearance(vectors={1: [1.0, 0.0], 2: [0.0, 1.0], 3: [1.0, 0.0]})
+        self.assertEqual(select_links([(1, BOX)], [(2, near), (3, alike)], DIAG, _config())[0][:2], (1, 2))
+        links = select_links([(1, BOX)], [(2, near), (3, alike)], DIAG, _config(), appearance)
+        self.assertEqual(links[0][:2], (1, 3))
+
+    def test_select_links_refuses_a_pair_below_the_minimum_similarity(self):
+        appearance = Appearance(vectors={1: [1.0, 0.0], 2: [0.0, 1.0]})
+        config = _config(appearance_min_similarity=0.47, cost_threshold=99)
+        self.assertEqual(select_links([(1, BOX)], [(2, BOX)], DIAG, config, appearance), [])

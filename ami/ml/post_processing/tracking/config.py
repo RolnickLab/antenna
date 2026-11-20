@@ -27,6 +27,13 @@ class TrackingConfig(pydantic.BaseModel):
     Two detections are linked only when the cost is below ``cost_threshold`` and
     every enabled limit passes. The field titles and descriptions are the help text
     shown on the admin form.
+
+    Appearance is optional. With ``feature_extraction_algorithm_id`` set, the cost also adds
+    ``appearance_weight * (1 - cosine similarity)`` of the two detections' stored feature vectors, and
+    ``appearance_min_similarity`` refuses pairs that look too different. A pair in which a detection
+    has no vector is compared on its boxes alone. ``species_label_algorithm_id`` with
+    ``species_conflict_penalty`` adds a fixed cost when two confident labels name unrelated taxa, and
+    ``crowding_reference_count`` raises the distance term on crowded captures.
     """
 
     source_image_collection_id: int | None = model_reference(
@@ -83,6 +90,71 @@ class TrackingConfig(pydantic.BaseModel):
         description=(
             "How strongly the distance between box centres, measured as a share of the image diagonal, "
             "raises the cost. 0 ignores distance. " + COST_NOTE
+        ),
+    )
+
+    feature_extraction_algorithm_id: int | None = model_reference(
+        "algorithm",
+        None,
+        title="Feature extractor",
+        description=(
+            "Compare how two detections look, with the feature vectors this algorithm (its id) stored for them. "
+            "Leave blank to compare boxes only. A detection without a vector is compared on its box alone."
+        ),
+    )
+    appearance_weight: float = pydantic.Field(
+        1.0,
+        title="Appearance weight",
+        ge=0,
+        description=(
+            "How strongly a difference in appearance raises the cost. The appearance term is 1 minus the "
+            "cosine similarity of the two feature vectors. Used only when a feature extractor is chosen."
+        ),
+    )
+    appearance_min_similarity: float | None = pydantic.Field(
+        None,
+        title="Minimum similarity",
+        ge=0,
+        le=1,
+        description=(
+            "Never link two detections whose feature vectors are less similar than this (0 to 1, where 1 is "
+            "identical). Leave blank for no limit. Used only when a feature extractor is chosen."
+        ),
+    )
+    species_label_algorithm_id: int | None = model_reference(
+        "algorithm",
+        None,
+        title="Species classifier",
+        description=(
+            "Read each detection's best label from this classifier (its id) to check whether two detections "
+            "were named as unrelated taxa. Leave blank to skip the check."
+        ),
+    )
+    species_conflict_penalty: float = pydantic.Field(
+        0.0,
+        title="Penalty for unrelated labels",
+        ge=0,
+        description=(
+            "Added to the cost when the two detections' best labels name unrelated taxa and both labels score "
+            "at least the minimum label score. Two labels are related when they name the same taxon or one is "
+            "an ancestor of the other. 0 turns the check off."
+        ),
+    )
+    species_conflict_min_score: float = pydantic.Field(
+        0.2,
+        title="Minimum label score",
+        ge=0,
+        le=1,
+        description="A label below this score is too uncertain to count in the check for unrelated labels.",
+    )
+    crowding_reference_count: int | None = pydantic.Field(
+        None,
+        title="Crowding reference count",
+        gt=0,
+        description=(
+            "Raise the distance term on crowded captures, where a near neighbour is more likely to be a "
+            "different insect. The term is multiplied by log(1 + n) / log(1 + this count), never by less than "
+            "1, where n is the larger number of detections in the two captures. Leave blank for no scaling."
         ),
     )
 
