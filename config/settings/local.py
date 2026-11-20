@@ -45,7 +45,9 @@ MIDDLEWARE += [  # noqa: F405
 
 # https://django-debug-toolbar.readthedocs.io/en/latest/configuration.html#debug-toolbar-config
 DEBUG_TOOLBAR_CONFIG = {
-    "DISABLE_PANELS": ["debug_toolbar.panels.redirects.RedirectsPanel"],
+    # The SQL panel is off: its parser raises an error on a very long query (for example an occurrence list
+    # that holds occurrences with hundreds of detections), and the request then fails with a 500.
+    "DISABLE_PANELS": ["debug_toolbar.panels.redirects.RedirectsPanel", "debug_toolbar.panels.sql.SQLPanel"],
     "SHOW_TEMPLATE_CONTEXT": True,
 }
 # https://django-debug-toolbar.readthedocs.io/en/latest/installation.html#internal-ips
