@@ -1,0 +1,25 @@
+# Extra services for running Antenna locally with Mothbox photo folders.
+# Used by mothbox/antenna-local.sh together with the main docker-compose.yml.
+#
+# local-files serves MOTHBOX_PHOTOS_DIR (set in the repo-root .env) to Antenna as read-only S3,
+# so Mothbox folders can be synced without uploading them. Each top-level sub-folder of that
+# directory becomes an S3 bucket. Same approach as Antenna's feat/local-files-gateway branch.
+services:
+  local-files:
+    image: rclone/rclone:1.75.1
+    profiles: [photos]
+    command: serve s3 /data --addr :9111 --read-only --dir-cache-time 30s --etag-hash "" --allow-origin "*"
+    volumes:
+      - type: bind
+        source: ${MOTHBOX_PHOTOS_DIR:-/MOTHBOX_PHOTOS_DIR-is-not-set}
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      # Loopback only: the gateway has no authentication.
+      - "127.0.0.1:9111:9111"
+    networks:
+      default:
+        aliases:
+          - local-files
