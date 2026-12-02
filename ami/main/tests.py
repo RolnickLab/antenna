@@ -7612,6 +7612,73 @@ class TestOccurrenceJobFilter(APITestCase):
         self.assertEqual(count, 4)
 
 
+class TestOccurrenceTrackingOrdering(APITestCase):
+    """
+    Covers ordering the occurrence list by a tracking figure (``path_length`` or ``label_agreement``).
+    Occurrences without a tracking result sort last in both directions, and occurrences with the same
+    figure keep a fixed order by id, so a page boundary cannot fall between unstable ties.
+    """
+
+    def setUp(self):
+        from ami.main.models import Taxon
+
+        self.project = Project.objects.create(name="Occurrence Tracking Ordering Project")
+        self.deployment = Deployment.objects.create(project=self.project, name="dep")
+        self.event = Event.objects.create(
+            project=self.project,
+            deployment=self.deployment,
+            group_by="2024-01-01",
+            start=datetime.datetime(2024, 1, 1, 0, 0),
+        )
+        self.source_image = SourceImage.objects.create(
+            deployment=self.deployment,
+            project=self.project,
+            event=self.event,
+            path="occ-tracking-ordering.jpg",
+        )
+        self.taxon = Taxon.objects.create(name="Occurrence Tracking Ordering Taxon")
+        self.algorithm = Algorithm.objects.create(name="Ordering tracker", key="ordering-tracker")
+        self.high = self._make_occurrence(figure=0.5)
+        self.tie_a = self._make_occurrence(figure=0.2)
+        self.tie_b = self._make_occurrence(figure=0.2)
+        self.untracked = self._make_occurrence(figure=None)
+
+    def _make_occurrence(self, figure: float | None) -> Occurrence:
+        occ = Occurrence.objects.create(
+            project=self.project,
+            event=self.event,
+            deployment=self.deployment,
+            determination=self.taxon,
+            determination_score=0.9,
+        )
+        Detection.objects.create(source_image=self.source_image, bbox=[0.0, 0.0, 1.0, 1.0], occurrence=occ)
+        if figure is not None:
+            AlgorithmResult.objects.record(
+                occurrence=occ,
+                algorithm=self.algorithm,
+                kind="tracking",
+                data={"path_length": figure, "label_agreement": figure},
+            )
+        return occ
+
+    def _ids(self, ordering: str) -> list[int]:
+        response = self.client.get(f"/api/v2/occurrences/?project_id={self.project.pk}&ordering={ordering}&limit=50")
+        self.assertEqual(response.status_code, 200)
+        return [row["id"] for row in response.json()["results"]]
+
+    def test_ascending_puts_ties_in_id_order_and_untracked_last(self):
+        for field in ("path_length", "label_agreement"):
+            with self.subTest(field=field):
+                self.assertEqual(self._ids(field), [self.tie_a.pk, self.tie_b.pk, self.high.pk, self.untracked.pk])
+
+    def test_descending_keeps_untracked_last_and_ties_in_id_order(self):
+        for field in ("path_length", "label_agreement"):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    self._ids(f"-{field}"), [self.high.pk, self.tie_a.pk, self.tie_b.pk, self.untracked.pk]
+                )
+
+
 class TestCleanupNullOnlyOccurrencesCommand(TestCase):
     """
     Covers ami/main/management/commands/cleanup_null_only_occurrences.py.
