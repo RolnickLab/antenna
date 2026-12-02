@@ -7229,6 +7229,74 @@ class TestOccurrenceJobFilter(APITestCase):
         self.assertEqual(count, 4)
 
 
+class TestOccurrenceOrderingTiebreak(APITestCase):
+    """
+    Covers the final ``pk`` sort key that ``NullsLastOrderingFilter`` adds. Rows that tie on every
+    requested field must come back in id order in both directions, so a page boundary cannot fall
+    between rows whose order changes from one request to the next.
+    """
+
+    def setUp(self):
+        from ami.main.models import Taxon
+
+        self.project = Project.objects.create(name="Occurrence Ordering Tiebreak Project")
+        self.deployment = Deployment.objects.create(project=self.project, name="dep")
+        self.event = Event.objects.create(
+            project=self.project,
+            deployment=self.deployment,
+            group_by="2024-01-01",
+            start=datetime.datetime(2024, 1, 1, 0, 0),
+        )
+        self.source_image = SourceImage.objects.create(
+            deployment=self.deployment,
+            project=self.project,
+            event=self.event,
+            path="occ-ordering-tiebreak.jpg",
+        )
+        self.taxon = Taxon.objects.create(name="Occurrence Ordering Tiebreak Taxon")
+        self.tie_a = self._make_occurrence(detections=1)
+        self.most = self._make_occurrence(detections=2)
+        self.tie_b = self._make_occurrence(detections=1)
+
+    def _make_occurrence(self, detections: int) -> Occurrence:
+        occ = Occurrence.objects.create(
+            project=self.project,
+            event=self.event,
+            deployment=self.deployment,
+            determination=self.taxon,
+            determination_score=0.9,
+        )
+        for _ in range(detections):
+            Detection.objects.create(source_image=self.source_image, bbox=[0.0, 0.0, 1.0, 1.0], occurrence=occ)
+        return occ
+
+    def _ids(self, ordering: str) -> list[int]:
+        response = self.client.get(f"/api/v2/occurrences/?project_id={self.project.pk}&ordering={ordering}&limit=50")
+        self.assertEqual(response.status_code, 200)
+        return [row["id"] for row in response.json()["results"]]
+
+    def test_ties_are_in_id_order_in_both_directions(self):
+        self.assertEqual(self._ids("detections_count"), [self.tie_a.pk, self.tie_b.pk, self.most.pk])
+        self.assertEqual(self._ids("-detections_count"), [self.most.pk, self.tie_a.pk, self.tie_b.pk])
+
+    def test_filter_appends_pk_only_when_not_already_requested(self):
+        from rest_framework.request import Request
+
+        from ami.base.filters import NullsLastOrderingFilter
+
+        class View:
+            ordering_fields = ["detections_count", "id"]
+            ordering = None
+
+        def expressions(ordering: str) -> list[tuple[str, bool]]:
+            request = Request(APIRequestFactory().get(f"/?ordering={ordering}"))
+            values = NullsLastOrderingFilter().get_ordering(request, Occurrence.objects.all(), View())
+            return [(value.expression.name, value.descending) for value in values]
+
+        self.assertEqual(expressions("-detections_count"), [("detections_count", True), ("pk", False)])
+        self.assertEqual(expressions("-id"), [("id", True)])
+
+
 class TestCleanupNullOnlyOccurrencesCommand(TestCase):
     """
     Covers ami/main/management/commands/cleanup_null_only_occurrences.py.

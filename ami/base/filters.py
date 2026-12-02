@@ -28,7 +28,14 @@ class NullsLastOrderingFilter(OrderingFilter):
         values = super().get_ordering(request, queryset, view)
         if not values:
             return values
-        return [OrderBy(F(value.lstrip("-")), descending=value.startswith("-"), nulls_last=True) for value in values]
+        ordering = [
+            OrderBy(F(value.lstrip("-")), descending=value.startswith("-"), nulls_last=True) for value in values
+        ]
+        # Rows that tie on every requested field, such as the many rows with a null or equal value,
+        # need a fixed order, or a row can move between pages from one request to the next.
+        if not any(value.lstrip("-") in ("pk", "id") for value in values):
+            ordering.append(OrderBy(F("pk")))
+        return ordering
 
 
 class ThresholdFilter(BaseFilterBackend):
