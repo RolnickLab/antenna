@@ -119,13 +119,15 @@
   }
 
   // A selected box keeps the colour of its confidence score. A white ring between the
-  // box and its outline, and a soft white glow around it, set it apart from the others.
+  // box and its outline sets it apart from the others, and a thin dark ring outside the
+  // outline keeps it visible on light backgrounds, such as a white sheet.
   &.active {
     outline-width: 3px;
     outline-offset: 2px;
     box-shadow: 0 0 0 2px var(--color-generic-white),
-      0 0 12px 6px
-        color-mix(in srgb, var(--color-generic-white) 55%, transparent);
+      0 0 0 7px var(--color-generic-black),
+      0 0 12px 8px
+        color-mix(in srgb, var(--color-generic-white) 45%, transparent);
   }
 
   &.extended {
