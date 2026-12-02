@@ -2,7 +2,7 @@ import { useSessionTaxonRoute } from 'components/session-taxon-link/session-taxo
 import { isGenusOrBelow } from 'components/taxon-details/utils'
 import { FrameLabel } from 'data-services/models/occurrence-details'
 import { Taxon } from 'data-services/models/taxa'
-import { BanIcon, ImageIcon } from 'lucide-react'
+import { BanIcon } from 'lucide-react'
 import { cn } from 'nova-ui-kit/utils'
 import { Link } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
@@ -41,21 +41,25 @@ export const FrameTaxonName = ({ taxon }: { taxon?: Taxon }) => {
 
 /**
  * Beside a frame's crop: which detection and when, then the classifier's name for it.
+ * The time links to the frame's capture in the session, when there is one.
  * `hasVector` is undefined when the payload did not say, and only a definite no is marked.
  */
 export const FrameCaption = ({
-  captureUrl,
   detectionId,
   hasVector,
   label,
+  onNavigate,
   timeLabel,
+  to,
 }: {
-  /** The whole capture this frame was cropped from, opened at full size. */
-  captureUrl?: string
   detectionId: string
   hasVector?: boolean
   label: FrameLabel
+  /** Called when the session link is followed, so a surrounding dialog can close. */
+  onNavigate?: () => void
   timeLabel: string
+  /** The session page at this frame's capture, with the occurrence selected. */
+  to?: string
 }) => (
   <div className="flex flex-col gap-0.5 body-small">
     <div className="flex items-baseline justify-between gap-2 text-muted-foreground tabular-nums whitespace-nowrap">
@@ -77,21 +81,19 @@ export const FrameCaption = ({
           </span>
         ) : null}
       </div>
-      <div className="flex items-center gap-1">
+      {to ? (
+        <Link
+          aria-label={translate(STRING.VIEW_IN_SESSION)}
+          className="text-primary-500 hover:underline"
+          onClick={onNavigate}
+          title={translate(STRING.VIEW_IN_SESSION)}
+          to={to}
+        >
+          {timeLabel}
+        </Link>
+      ) : (
         <span>{timeLabel}</span>
-        {captureUrl ? (
-          <a
-            aria-label={translate(STRING.TRACK_OPEN_FULL_CAPTURE)}
-            className="flex items-center hover:text-foreground"
-            href={captureUrl}
-            rel="noreferrer"
-            target="_blank"
-            title={translate(STRING.TRACK_OPEN_FULL_CAPTURE)}
-          >
-            <ImageIcon aria-hidden className="w-3 h-3" />
-          </a>
-        ) : null}
-      </div>
+      )}
     </div>
     <span className="font-medium">
       <FrameTaxonName taxon={label.taxon} />

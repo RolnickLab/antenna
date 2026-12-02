@@ -1,10 +1,6 @@
 import classNames from 'classnames'
 import { LicenseInfo } from 'components/license-info/license-info'
-import { ChevronRightIcon } from 'lucide-react'
-import { buttonVariants } from 'nova-ui-kit'
-import { cn } from 'nova-ui-kit/utils'
 import { ReactNode, useState } from 'react'
-import { Link } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
 import styles from './blueprint-collection.module.scss'
 import { missingCropSize } from './crop-size'
@@ -79,15 +75,11 @@ const CropImage = ({
 }
 
 export const BlueprintItem = ({
-  actions,
   caption,
   item,
-  onLinkClick,
   selected,
 }: {
-  actions?: ReactNode
   caption?: ReactNode
-  onLinkClick?: () => void
   /** The frame a link pointed at. */
   selected?: boolean
   item: {
@@ -96,7 +88,6 @@ export const BlueprintItem = ({
     label: string
     timeLabel: string
     countLabel: string
-    to?: string
   }
 }) => (
   <div
@@ -115,22 +106,6 @@ export const BlueprintItem = ({
           {item.timeLabel}
         </span>
       )}
-      <div className="flex items-center gap-1">
-        {item.to ? (
-          <Link
-            className={cn(
-              buttonVariants({ size: 'small', variant: 'ghost' }),
-              'px-2 -ml-2'
-            )}
-            onClick={onLinkClick}
-            to={item.to}
-          >
-            <span>{translate(STRING.VIEW_IN_SESSION)}</span>
-            <ChevronRightIcon className="w-4 h-4" />
-          </Link>
-        ) : null}
-        {actions}
-      </div>
     </div>
   </div>
 )

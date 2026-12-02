@@ -69,8 +69,6 @@ export interface FrameLabel {
 /** One detection of an occurrence, as a frame of the detection strip. */
 export interface OccurrenceFrame {
   captureId?: string
-  /** The full capture the crop was cut from, when its image is stored. */
-  captureUrl?: string
   /** Position in the occurrence, earliest first, counted from 0. */
   frameIndex: number
   frameLabel: FrameLabel
@@ -135,7 +133,6 @@ export const convertFrames = (
 
       return {
         captureId: detection.capture ? `${detection.capture.id}` : undefined,
-        captureUrl: detection.capture?.url || undefined,
         frameIndex,
         frameLabel,
         id: `${detection.id}`,

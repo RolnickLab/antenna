@@ -474,7 +474,6 @@ export enum STRING {
   TRACK_OFFSET_HOURS,
   TRACK_OFFSET_MINUTES,
   TRACK_OFFSET_SECONDS,
-  TRACK_OPEN_FULL_CAPTURE,
   TAXON_IN_SESSION,
   TRACK_PATH_ERROR,
   TRACK_PATH_GO_TO_FRAME,
@@ -500,7 +499,6 @@ export enum STRING {
   TRACK_FRAMES_PAGE_LAST,
   TRACK_FRAMES_PAGE_LATER,
   TRACK_FRAMES_RANGE,
-  TRACK_JUMP_ONLY_FRAME,
 }
 
 const ENGLISH_STRINGS: { [key in STRING]: string } = {
@@ -1040,7 +1038,6 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.TRACK_OFFSET_HOURS]: '{{hours}} h {{minutes}} min',
   [STRING.TRACK_OFFSET_MINUTES]: '{{count}} min',
   [STRING.TRACK_OFFSET_SECONDS]: '{{count}} s',
-  [STRING.TRACK_OPEN_FULL_CAPTURE]: 'Open the full capture',
   [STRING.TAXON_IN_SESSION]: 'All {{name}} in this session',
   [STRING.TRACK_PATH_ERROR]: 'Could not load the path',
   [STRING.TRACK_PATH_GO_TO_FRAME]: 'Go to detection at {{time}}',
@@ -1068,7 +1065,6 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.TRACK_FRAMES_PAGE_LAST]: 'Last detections of the occurrence',
   [STRING.TRACK_FRAMES_PAGE_LATER]: 'Later detections',
   [STRING.TRACK_FRAMES_RANGE]: 'Detections {{start}}–{{end}} of {{total}}',
-  [STRING.TRACK_JUMP_ONLY_FRAME]: 'Open in session',
 }
 
 // When we have more translations available, this function could return a value based on current language settings.

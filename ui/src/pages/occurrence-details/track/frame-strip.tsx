@@ -136,19 +136,15 @@ export const FrameStrip = ({
     <BlueprintItem
       caption={
         <FrameCaption
-          captureUrl={frame.captureUrl}
           detectionId={frame.id}
           label={frame.frameLabel}
+          onNavigate={onNavigate}
           timeLabel={frame.timeLabel}
+          to={sessionLink(frame.captureId)}
         />
       }
-      item={{
-        ...frame,
-        countLabel: '',
-        to: sessionLink(frame.captureId),
-      }}
+      item={{ ...frame, countLabel: '' }}
       key={frame.id}
-      onLinkClick={onNavigate}
       selected={frame.id === selectedId}
     />
   )
@@ -165,7 +161,7 @@ export const FrameStrip = ({
           <div className="flex flex-wrap items-center gap-1">
             {total === 1 ? (
               <JumpToFrame
-                label={translate(STRING.TRACK_JUMP_ONLY_FRAME)}
+                label={translate(STRING.VIEW_IN_SESSION)}
                 onClick={onNavigate}
                 to={sessionLink(lastFrame?.captureId)}
               />
