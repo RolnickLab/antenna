@@ -1,6 +1,5 @@
 import { CopyLinkButton } from 'components/copy-link-button/copy-link-button'
 import { DeterminationScore } from 'components/determination-score'
-import { SessionTaxonLink } from 'components/session-taxon-link/session-taxon-link'
 import { useOccurrencePath } from 'data-services/hooks/occurrences/useOccurrencePath'
 import { PathFrame } from 'data-services/models/occurrence-path'
 import { Loader2Icon, RouteIcon, XIcon } from 'lucide-react'
@@ -22,7 +21,6 @@ export interface ToolbarOccurrence {
   label: string
   score: number
   scoreLabel?: string
-  taxonId?: string
 }
 
 const describeFrames = (count: number) =>
@@ -159,18 +157,12 @@ export const OccurrenceToolbar = ({
     <div className="flex flex-col items-stretch gap-3 min-w-56 max-w-80">
       <div className="flex flex-col items-start gap-2">
         <div className="flex items-start justify-between gap-2 w-full">
-          <div className="flex items-start gap-1 min-w-0">
-            <button
-              className="body-base text-primary font-medium text-left"
-              onClick={onOpenOccurrence}
-            >
-              <span>{occurrence.label}</span>
-            </button>
-            <SessionTaxonLink
-              taxonId={occurrence.taxonId}
-              taxonName={occurrence.label}
-            />
-          </div>
+          <button
+            className="body-base text-primary font-medium text-left"
+            onClick={onOpenOccurrence}
+          >
+            <span>{occurrence.label}</span>
+          </button>
 
           {onDismiss ? (
             <Button

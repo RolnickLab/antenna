@@ -1,3 +1,4 @@
+import { getSessionTaxonRoute } from 'components/session-taxon-link/session-taxon-route'
 import {
   ModelRefValue,
   ModelRefValues,
@@ -14,7 +15,7 @@ import {
 } from 'data-services/models/occurrence-history'
 import { OccurrenceDetails as Occurrence } from 'data-services/models/occurrence-details'
 import { FilterIcon, LucideIcon, RouteIcon, RulerIcon } from 'lucide-react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { getModelRefLabel } from 'utils/model-references'
 import { APP_ROUTES } from 'utils/constants'
 import { STRING, translate } from 'utils/language'
@@ -90,21 +91,40 @@ const formatDuration = (seconds: number) => {
   })
 }
 
-/** Each taxon the labels named, its detections and best score; the name is the copy saved with the result. */
+/**
+ * Each taxon the labels named, its detections and best score; the name is the copy saved with the
+ * result. With a known session, each name opens that taxon's occurrences in the same session.
+ */
 const TaxaNamed = ({
   projectId,
+  sessionId,
   taxa,
 }: {
   projectId: string
+  sessionId?: string
   taxa: TrackingTaxonLabels[]
 }) => (
   <ul className="flex flex-col gap-1">
     {taxa.map((taxon) => (
       <li key={taxon.taxon_id}>
-        <ModelRefValue
-          projectId={projectId}
-          reference={{ type: 'taxon', id: taxon.taxon_id, name: taxon.name }}
-        />{' '}
+        {sessionId ? (
+          <Link
+            className="underline underline-offset-4"
+            title={translate(STRING.TAXON_IN_SESSION, { name: taxon.name })}
+            to={getSessionTaxonRoute({
+              projectId,
+              sessionId,
+              taxonId: `${taxon.taxon_id}`,
+            })}
+          >
+            {taxon.name}
+          </Link>
+        ) : (
+          <ModelRefValue
+            projectId={projectId}
+            reference={{ type: 'taxon', id: taxon.taxon_id, name: taxon.name }}
+          />
+        )}{' '}
         <span className="text-muted-foreground">
           {translate(STRING.HISTORY_TRACKING_TAXON_VALUE, {
             count: `${taxon.detection_count}`,
@@ -253,7 +273,11 @@ export const AlgorithmResult = ({
           {
             label: translate(STRING.HISTORY_TRACKING_TAXA),
             value: data.taxa?.length ? (
-              <TaxaNamed projectId={projectId as string} taxa={data.taxa} />
+              <TaxaNamed
+                projectId={projectId as string}
+                sessionId={occurrence.sessionId}
+                taxa={data.taxa}
+              />
             ) : (
               data.distinct_taxa
             ),

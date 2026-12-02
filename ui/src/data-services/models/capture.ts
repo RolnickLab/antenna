@@ -7,7 +7,6 @@ export type ServerCapture = any // TODO: Update this type
 export type DetectionOccurrence = {
   id: string
   determination: {
-    id: number
     name: string
   }
   determination_score: number
@@ -22,8 +21,6 @@ export type CaptureDetection = {
   occurrenceMeetsCriteria: boolean
   score: number
   scoreLabel: string
-  /** The taxon the detection's occurrence is determined as. */
-  taxonId?: string
 }
 
 const getDetectionLabel = (detection: CaptureDetection) => {
@@ -76,9 +73,6 @@ export class Capture {
             occurrenceMeetsCriteria: detection.occurrence_meets_criteria,
             score: getDetectionScore(detection),
             scoreLabel: getDetectionScoreLabel(detection),
-            taxonId: detection.occurrence?.determination
-              ? `${detection.occurrence.determination.id}`
-              : undefined,
           }
         }
       )

@@ -1,8 +1,5 @@
 import { CopyLinkButton } from 'components/copy-link-button/copy-link-button'
-import {
-  SessionScopeProvider,
-  SessionTaxonLink,
-} from 'components/session-taxon-link/session-taxon-link'
+import { SessionScopeProvider } from 'components/session-taxon-link/session-taxon-link'
 import { TaxonDetails } from 'components/taxon-details/taxon-details'
 import { useOccurrenceHistory } from 'data-services/hooks/occurrences/useOccurrenceHistory'
 import { OccurrenceDetails as Occurrence } from 'data-services/models/occurrence-details'
@@ -123,26 +120,20 @@ export const OccurrenceDetails = ({
           <meta name="og:image" content={occurrence.images[0]?.src} />
         </Helmet>
         <div className={styles.header}>
-          <div className="flex items-start gap-1">
-            <TaxonDetails
-              onTaxonClick={(id) =>
-                navigate(
-                  getAppRoute({
-                    to: APP_ROUTES.TAXON_DETAILS({
-                      projectId: projectId as string,
-                      taxonId: id,
-                    }),
-                  })
-                )
-              }
-              size="lg"
-              taxon={occurrence.determinationTaxon}
-            />
-            <SessionTaxonLink
-              taxonId={occurrence.determinationTaxon.id}
-              taxonName={occurrence.determinationTaxon.name}
-            />
-          </div>
+          <TaxonDetails
+            onTaxonClick={(id) =>
+              navigate(
+                getAppRoute({
+                  to: APP_ROUTES.TAXON_DETAILS({
+                    projectId: projectId as string,
+                    taxonId: id,
+                  }),
+                })
+              )
+            }
+            size="lg"
+            taxon={occurrence.determinationTaxon}
+          />
           <div className={styles.taxonActions}>
             {occurrence.determinationScore !== undefined ? (
               <BasicTooltip
