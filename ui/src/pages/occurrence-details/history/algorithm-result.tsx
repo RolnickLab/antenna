@@ -14,8 +14,9 @@ import {
 } from 'data-services/models/occurrence-history'
 import { OccurrenceDetails as Occurrence } from 'data-services/models/occurrence-details'
 import { FilterIcon, LucideIcon, RouteIcon, RulerIcon } from 'lucide-react'
-import { useParams } from 'react-router-dom'
+import { useNavigate, useParams } from 'react-router-dom'
 import { getModelRefLabel } from 'utils/model-references'
+import { APP_ROUTES } from 'utils/constants'
 import { STRING, translate } from 'utils/language'
 import { UserInfo } from 'utils/user/types'
 import { HistoryStat, HistoryStats } from './history-stats'
@@ -149,7 +150,19 @@ export const AlgorithmResult = ({
   occurrence: Occurrence
 }) => {
   const { projectId } = useParams()
+  const navigate = useNavigate()
   const Icon = KIND_ICONS[entry.kind]
+  const algorithmId = entry.algorithm?.id
+  const openAlgorithm =
+    algorithmId !== undefined
+      ? () =>
+          navigate(
+            APP_ROUTES.ALGORITHM_DETAILS({
+              projectId: projectId as string,
+              algorithmId: `${algorithmId}`,
+            })
+          )
+      : undefined
   const prediction = getResultPrediction(
     entry,
     occurrence.machinePredictions,
@@ -354,6 +367,8 @@ export const AlgorithmResult = ({
         .filter((p) => p.taxon.id === `${determination.id}`)
         .sort((a, b) => b.score - a.score)[0]
     : undefined
+  // The card names the run's own algorithm, and the classifier's agree action and runner-up
+  // predictions stay on the classifier's card.
   if (backingPrediction) {
     return (
       <MachinePrediction
@@ -361,6 +376,8 @@ export const AlgorithmResult = ({
         currentUser={currentUser}
         identification={backingPrediction}
         occurrence={occurrence}
+        onTitleClick={openAlgorithm}
+        readOnly
         timestamp={entry.timestamp}
       >
         <HistoryStats stats={stats} />

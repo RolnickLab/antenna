@@ -36,6 +36,8 @@ export const MachinePrediction = ({
   identification,
   job,
   occurrence,
+  onTitleClick,
+  readOnly,
   subTitle,
   timestamp,
   title,
@@ -50,6 +52,10 @@ export const MachinePrediction = ({
   /** The job that wrote the prediction, shown as a row when the history names one. */
   job?: ServerModelRef
   occurrence: Occurrence
+  /** Replaces opening the classifier's page, for a card that belongs to another algorithm. */
+  onTitleClick?: () => void
+  /** Shows the prediction and its score without the agree action or the runner-up predictions. */
+  readOnly?: boolean
   /** Replaces the terminal/intermediate label. */
   subTitle?: string
   timestamp?: string
@@ -63,17 +69,26 @@ export const MachinePrediction = ({
       avatar={avatar ?? <img alt="" src={machineAvatar} />}
       avatarTooltip={avatarTooltip ?? translate(STRING.MACHINE_PREDICTION)}
       firstRow={
-        <AgreeablePredictionRow
-          applied={identification.applied}
-          currentUser={currentUser}
-          occurrence={occurrence}
-          predictionId={identification.id}
-          score={identification.score}
-          taxon={identification.taxon}
-        />
+        readOnly ? (
+          <PredictionRow
+            applied={identification.applied}
+            score={identification.score}
+            taxon={identification.taxon}
+          />
+        ) : (
+          <AgreeablePredictionRow
+            applied={identification.applied}
+            currentUser={currentUser}
+            occurrence={occurrence}
+            predictionId={identification.id}
+            score={identification.score}
+            taxon={identification.taxon}
+          />
+        )
       }
       onTitleClick={
-        identification.algorithm
+        onTitleClick ??
+        (identification.algorithm
           ? () =>
               navigate(
                 APP_ROUTES.ALGORITHM_DETAILS({
@@ -81,7 +96,7 @@ export const MachinePrediction = ({
                   algorithmId: identification.algorithm?.id,
                 })
               )
-          : undefined
+          : undefined)
       }
       subTitle={
         subTitle ??
@@ -98,14 +113,16 @@ export const MachinePrediction = ({
     >
       {(open) => (
         <>
-          <MorePredictions
-            currentUser={currentUser}
-            occurrence={occurrence}
-            open={open}
-            predictionId={identification.id}
-            shownTaxonId={identification.taxon.id}
-            showEmpty={!children}
-          />
+          {readOnly ? null : (
+            <MorePredictions
+              currentUser={currentUser}
+              occurrence={occurrence}
+              open={open}
+              predictionId={identification.id}
+              shownTaxonId={identification.taxon.id}
+              showEmpty={!children}
+            />
+          )}
           {job ? (
             <HistoryStats
               stats={[
