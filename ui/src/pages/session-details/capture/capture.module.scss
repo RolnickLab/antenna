@@ -118,8 +118,14 @@
     outline: 2px solid var(--color-neutral-500);
   }
 
+  // A selected box keeps the colour of its confidence score. A white ring between the
+  // box and its outline, and a soft white glow around it, set it apart from the others.
   &.active {
-    outline: 2px solid var(--color-secondary-400);
+    outline-width: 3px;
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--color-generic-white),
+      0 0 12px 6px
+        color-mix(in srgb, var(--color-generic-white) 55%, transparent);
   }
 
   &.extended {
