@@ -121,6 +121,22 @@ export class Occurrence {
       : undefined
   }
 
+  get movementLabel(): string | undefined {
+    const pathLength = this._occurrence.path_length
+
+    return typeof pathLength === 'number'
+      ? `${Math.round(pathLength * 1000) / 10}%`
+      : undefined
+  }
+
+  get labelAgreementLabel(): string | undefined {
+    const agreement = this._occurrence.label_agreement
+
+    return typeof agreement === 'number'
+      ? `${Math.round(agreement * 1000) / 10}%`
+      : undefined
+  }
+
   get displayName(): string {
     return `${this.determinationTaxon.name} #${this.id}`
   }

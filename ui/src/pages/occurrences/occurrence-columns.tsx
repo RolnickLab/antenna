@@ -165,12 +165,42 @@ export const columns = ({
     renderCell: (item: Occurrence) => <BasicTableCell value={item.timeLabel} />,
   },
   {
+    id: 'detections',
+    name: translate(STRING.FIELD_LABEL_DETECTIONS),
+    sortField: 'detections_count',
+    renderCell: (item: Occurrence) => (
+      <BasicTableCell value={item.numDetections} />
+    ),
+  },
+  {
     id: 'duration',
     name: translate(STRING.FIELD_LABEL_DURATION),
     sortField: 'duration',
     renderCell: (item: Occurrence) => (
       <BasicTableCell
         value={item.durationLabel ?? translate(STRING.VALUE_NOT_AVAILABLE)}
+      />
+    ),
+  },
+  {
+    id: 'movement',
+    name: translate(STRING.FIELD_LABEL_MOVEMENT),
+    sortField: 'path_length',
+    renderCell: (item: Occurrence) => (
+      <BasicTableCell
+        value={item.movementLabel ?? translate(STRING.VALUE_NOT_AVAILABLE)}
+      />
+    ),
+  },
+  {
+    id: 'label-agreement',
+    name: translate(STRING.FIELD_LABEL_LABEL_AGREEMENT),
+    sortField: 'label_agreement',
+    renderCell: (item: Occurrence) => (
+      <BasicTableCell
+        value={
+          item.labelAgreementLabel ?? translate(STRING.VALUE_NOT_AVAILABLE)
+        }
       />
     ),
   },
