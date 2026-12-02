@@ -1,4 +1,5 @@
 import { DeleteForm } from 'components/form/delete-form/delete-form'
+import { SessionTaxonLink } from 'components/session-taxon-link/session-taxon-link'
 import { TaxonDetails } from 'components/taxon-details/taxon-details'
 import { useDeleteIdentification } from 'data-services/hooks/identifications/useDeleteIdentification'
 import {
@@ -75,17 +76,23 @@ export const HumanIdentification = ({
             className="border-border border-t"
           >
             <div className="w-full flex flex-col items-end gap-4">
-              <Link
-                className="w-full"
-                to={getAppRoute({
-                  to: APP_ROUTES.TAXON_DETAILS({
-                    projectId: projectId as string,
-                    taxonId: identification.taxon.id,
-                  }),
-                })}
-              >
-                <TaxonDetails compact taxon={identification.taxon} />
-              </Link>
+              <div className="w-full flex items-start gap-1">
+                <Link
+                  className="grow"
+                  to={getAppRoute({
+                    to: APP_ROUTES.TAXON_DETAILS({
+                      projectId: projectId as string,
+                      taxonId: identification.taxon.id,
+                    }),
+                  })}
+                >
+                  <TaxonDetails compact taxon={identification.taxon} />
+                </Link>
+                <SessionTaxonLink
+                  taxonId={identification.taxon.id}
+                  taxonName={identification.taxon.name}
+                />
+              </div>
               {identification.comment ? (
                 <p className="w-full body-small italic text-muted-foreground">
                   "{identification.comment}"

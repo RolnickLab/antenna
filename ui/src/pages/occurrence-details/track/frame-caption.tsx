@@ -1,22 +1,39 @@
+import { useSessionTaxonRoute } from 'components/session-taxon-link/session-taxon-link'
 import { isGenusOrBelow } from 'components/taxon-details/utils'
 import { FrameLabel } from 'data-services/models/occurrence-details'
 import { Taxon } from 'data-services/models/taxa'
 import { BanIcon, ImageIcon } from 'lucide-react'
 import { cn } from 'nova-ui-kit/utils'
+import { Link } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
 
+/**
+ * The classifier's name for one frame. Inside a session it links to the occurrences of
+ * that taxon in the same session.
+ */
 export const FrameTaxonName = ({ taxon }: { taxon?: Taxon }) => {
   const name = taxon?.name ?? translate(STRING.TRACK_FRAME_NO_CLASSIFICATION)
+  const to = useSessionTaxonRoute(taxon?.id)
+  const className = cn(
+    'break-words',
+    taxon ? 'text-foreground' : 'text-muted-foreground',
+    { italic: !!taxon && isGenusOrBelow(taxon) }
+  )
+
+  if (taxon && to) {
+    return (
+      <Link
+        className={cn(className, 'text-primary-500 hover:underline')}
+        title={translate(STRING.TAXON_IN_SESSION, { name })}
+        to={to}
+      >
+        {name}
+      </Link>
+    )
+  }
 
   return (
-    <span
-      className={cn(
-        'break-words',
-        taxon ? 'text-foreground' : 'text-muted-foreground',
-        { italic: !!taxon && isGenusOrBelow(taxon) }
-      )}
-      title={name}
-    >
+    <span className={className} title={name}>
       {name}
     </span>
   )

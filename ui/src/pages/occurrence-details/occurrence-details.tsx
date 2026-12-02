@@ -1,4 +1,8 @@
 import { CopyLinkButton } from 'components/copy-link-button/copy-link-button'
+import {
+  SessionScopeProvider,
+  SessionTaxonLink,
+} from 'components/session-taxon-link/session-taxon-link'
 import { TaxonDetails } from 'components/taxon-details/taxon-details'
 import { useOccurrenceHistory } from 'data-services/hooks/occurrences/useOccurrenceHistory'
 import { OccurrenceDetails as Occurrence } from 'data-services/models/occurrence-details'
@@ -110,181 +114,192 @@ export const OccurrenceDetails = ({
   ]
 
   return (
-    <div className={styles.wrapper} ref={containerRef}>
-      <Helmet>
-        <meta name="og:image" content={occurrence.images[0]?.src} />
-      </Helmet>
-      <div className={styles.header}>
-        <TaxonDetails
-          onTaxonClick={(id) =>
-            navigate(
-              getAppRoute({
-                to: APP_ROUTES.TAXON_DETAILS({
-                  projectId: projectId as string,
-                  taxonId: id,
-                }),
-              })
-            )
-          }
-          size="lg"
-          taxon={occurrence.determinationTaxon}
-        />
-        <div className={styles.taxonActions}>
-          {occurrence.determinationScore !== undefined ? (
-            <BasicTooltip
-              content={
-                occurrence.determinationVerified
-                  ? translate(STRING.VERIFIED_BY, {
-                      name: occurrence.determinationVerifiedBy?.name,
-                    })
-                  : translate(STRING.MACHINE_PREDICTION_SCORE, {
-                      score: `${occurrence.determinationScore}`,
-                    })
+    <SessionScopeProvider
+      projectId={projectId as string}
+      sessionId={occurrence.sessionId}
+    >
+      <div className={styles.wrapper} ref={containerRef}>
+        <Helmet>
+          <meta name="og:image" content={occurrence.images[0]?.src} />
+        </Helmet>
+        <div className={styles.header}>
+          <div className="flex items-start gap-1">
+            <TaxonDetails
+              onTaxonClick={(id) =>
+                navigate(
+                  getAppRoute({
+                    to: APP_ROUTES.TAXON_DETAILS({
+                      projectId: projectId as string,
+                      taxonId: id,
+                    }),
+                  })
+                )
               }
-            >
-              <IdentificationScore
-                confirmed={occurrence.determinationVerified}
-                confidenceScore={occurrence.determinationScore}
-              />
-            </BasicTooltip>
-          ) : null}
-          <MoreActions
-            embeddingAlgorithms={occurrence.embeddingAlgorithms}
-            occurrenceId={occurrence.id}
-            projectId={projectId as string}
-          />
-          {canUpdate && (
-            <>
-              <Agree
-                agreed={userInfo ? occurrence.userAgreed(userInfo.id) : false}
-                agreeWith={{
-                  identificationId: occurrence.determinationIdentificationId,
-                  predictionId: occurrence.determinationPredictionId,
-                }}
-                applied
-                occurrenceId={occurrence.id}
-                taxonId={occurrence.determinationTaxon.id}
-              />
+              size="lg"
+              taxon={occurrence.determinationTaxon}
+            />
+            <SessionTaxonLink
+              taxonId={occurrence.determinationTaxon.id}
+              taxonName={occurrence.determinationTaxon.name}
+            />
+          </div>
+          <div className={styles.taxonActions}>
+            {occurrence.determinationScore !== undefined ? (
+              <BasicTooltip
+                content={
+                  occurrence.determinationVerified
+                    ? translate(STRING.VERIFIED_BY, {
+                        name: occurrence.determinationVerifiedBy?.name,
+                      })
+                    : translate(STRING.MACHINE_PREDICTION_SCORE, {
+                        score: `${occurrence.determinationScore}`,
+                      })
+                }
+              >
+                <IdentificationScore
+                  confirmed={occurrence.determinationVerified}
+                  confidenceScore={occurrence.determinationScore}
+                />
+              </BasicTooltip>
+            ) : null}
+            <MoreActions
+              embeddingAlgorithms={occurrence.embeddingAlgorithms}
+              occurrenceId={occurrence.id}
+              projectId={projectId as string}
+            />
+            {canUpdate && (
+              <>
+                <Agree
+                  agreed={userInfo ? occurrence.userAgreed(userInfo.id) : false}
+                  agreeWith={{
+                    identificationId: occurrence.determinationIdentificationId,
+                    predictionId: occurrence.determinationPredictionId,
+                  }}
+                  applied
+                  occurrenceId={occurrence.id}
+                  taxonId={occurrence.determinationTaxon.id}
+                />
+                <Button
+                  onClick={() => {
+                    setSelectedTab(TABS.IDENTIFICATION)
+                    setSuggestIdOpen(true)
+                  }}
+                  size="small"
+                  variant="outline"
+                >
+                  <SearchIcon className="w-4 h-4" />
+                  <span>{translate(STRING.SUGGEST_ID)}</span>
+                </Button>
+                <IdQuickActions
+                  occurrenceIds={[occurrence.id]}
+                  occurrenceTaxa={[occurrence.determinationTaxon]}
+                />
+              </>
+            )}
+            {!canUpdate && !loggedIn && (
               <Button
-                onClick={() => {
-                  setSelectedTab(TABS.IDENTIFICATION)
-                  setSuggestIdOpen(true)
-                }}
+                onClick={() =>
+                  navigate(APP_ROUTES.LOGIN, {
+                    state: {
+                      to: {
+                        pathname: location.pathname,
+                        search: location.search,
+                      },
+                    },
+                  })
+                }
                 size="small"
                 variant="outline"
               >
-                <SearchIcon className="w-4 h-4" />
-                <span>{translate(STRING.SUGGEST_ID)}</span>
+                Login to suggest ID
               </Button>
-              <IdQuickActions
-                occurrenceIds={[occurrence.id]}
-                occurrenceTaxa={[occurrence.determinationTaxon]}
-              />
-            </>
-          )}
-          {!canUpdate && !loggedIn && (
-            <Button
-              onClick={() =>
-                navigate(APP_ROUTES.LOGIN, {
-                  state: {
-                    to: {
-                      pathname: location.pathname,
-                      search: location.search,
-                    },
-                  },
-                })
-              }
-              size="small"
-              variant="outline"
-            >
-              Login to suggest ID
-            </Button>
-          )}
+            )}
+          </div>
         </div>
-      </div>
-      <div className={styles.content}>
-        <div className={styles.infoWrapper}>
-          <div className={styles.infoContainer}>
-            <div className={styles.fields}>
-              <Tabs.Root value={selectedTab} onValueChange={setSelectedTab}>
-                <Tabs.List>
-                  <Tabs.Trigger
-                    value={TABS.FIELDS}
-                    label={translate(STRING.TAB_ITEM_FIELDS)}
-                  />
-                  <Tabs.Trigger
-                    value={TABS.IDENTIFICATION}
-                    label={translate(STRING.TAB_ITEM_IDENTIFICATION)}
-                  />
-                  <Tabs.Trigger value={TABS.RAW} label="Raw" />
-                </Tabs.List>
-                <Tabs.Content value={TABS.FIELDS}>
-                  <div className="grid gap-6">
-                    {fields.map((field, index) => (
-                      <InfoBlockField key={index} label={field.label}>
-                        <InfoBlockFieldValue
-                          value={field.value}
-                          to={field.to}
-                        />
+        <div className={styles.content}>
+          <div className={styles.infoWrapper}>
+            <div className={styles.infoContainer}>
+              <div className={styles.fields}>
+                <Tabs.Root value={selectedTab} onValueChange={setSelectedTab}>
+                  <Tabs.List>
+                    <Tabs.Trigger
+                      value={TABS.FIELDS}
+                      label={translate(STRING.TAB_ITEM_FIELDS)}
+                    />
+                    <Tabs.Trigger
+                      value={TABS.IDENTIFICATION}
+                      label={translate(STRING.TAB_ITEM_IDENTIFICATION)}
+                    />
+                    <Tabs.Trigger value={TABS.RAW} label="Raw" />
+                  </Tabs.List>
+                  <Tabs.Content value={TABS.FIELDS}>
+                    <div className="grid gap-6">
+                      {fields.map((field, index) => (
+                        <InfoBlockField key={index} label={field.label}>
+                          <InfoBlockFieldValue
+                            value={field.value}
+                            to={field.to}
+                          />
+                        </InfoBlockField>
+                      ))}
+                      <InfoBlockField
+                        label={translate(STRING.FIELD_LABEL_OCCURRENCE_NUMBER)}
+                      >
+                        <div className="flex items-center gap-1">
+                          <InfoBlockFieldValue value={occurrence.id} />
+                          <CopyLinkButton value={window.location.href} />
+                        </div>
                       </InfoBlockField>
-                    ))}
-                    <InfoBlockField
-                      label={translate(STRING.FIELD_LABEL_OCCURRENCE_NUMBER)}
-                    >
-                      <div className="flex items-center gap-1">
-                        <InfoBlockFieldValue value={occurrence.id} />
-                        <CopyLinkButton value={window.location.href} />
-                      </div>
-                    </InfoBlockField>
-                  </div>
-                </Tabs.Content>
-                <Tabs.Content value={TABS.IDENTIFICATION}>
-                  <div className={styles.identifications}>
-                    {suggestIdOpen && (
-                      <Box className="p-0 relative">
-                        <StatusLabel label={translate(STRING.NEW_ID)} />
-                        <SuggestId
-                          occurrenceIds={[occurrence.id]}
-                          onCancel={() => setSuggestIdOpen(false)}
-                        />
-                      </Box>
-                    )}
+                    </div>
+                  </Tabs.Content>
+                  <Tabs.Content value={TABS.IDENTIFICATION}>
+                    <div className={styles.identifications}>
+                      {suggestIdOpen && (
+                        <Box className="p-0 relative">
+                          <StatusLabel label={translate(STRING.NEW_ID)} />
+                          <SuggestId
+                            occurrenceIds={[occurrence.id]}
+                            onCancel={() => setSuggestIdOpen(false)}
+                          />
+                        </Box>
+                      )}
 
-                    <OccurrenceTimeline
-                      currentUser={userInfo}
-                      entries={history.entries}
-                      error={history.error}
-                      isLoading={history.isLoading}
-                      occurrence={occurrence}
-                    />
-                  </div>
-                </Tabs.Content>
-                <Tabs.Content value={TABS.RAW}>
-                  <div className="flex flex-col gap-4">
-                    <CodeBlock
-                      className="flex items-center"
-                      externalLink={occurrence.endpointURL}
-                      snippet={`GET ${occurrence.endpointURL}`}
-                    />
-                    <CodeBlock snippet={occurrence.rawData} />
-                  </div>
-                </Tabs.Content>
-              </Tabs.Root>
+                      <OccurrenceTimeline
+                        currentUser={userInfo}
+                        entries={history.entries}
+                        error={history.error}
+                        isLoading={history.isLoading}
+                        occurrence={occurrence}
+                      />
+                    </div>
+                  </Tabs.Content>
+                  <Tabs.Content value={TABS.RAW}>
+                    <div className="flex flex-col gap-4">
+                      <CodeBlock
+                        className="flex items-center"
+                        externalLink={occurrence.endpointURL}
+                        snippet={`GET ${occurrence.endpointURL}`}
+                      />
+                      <CodeBlock snippet={occurrence.rawData} />
+                    </div>
+                  </Tabs.Content>
+                </Tabs.Root>
+              </div>
+            </div>
+          </div>
+          <div className={styles.blueprintWrapper}>
+            <div className={styles.blueprintContainer}>
+              <FrameStrip
+                // Keyed so the open page does not carry over to the next occurrence.
+                key={occurrence.id}
+                occurrence={occurrence}
+                onNavigate={onNavigate}
+                projectId={projectId as string}
+              />
             </div>
           </div>
         </div>
-        <div className={styles.blueprintWrapper}>
-          <div className={styles.blueprintContainer}>
-            <FrameStrip
-              // Keyed so the open page does not carry over to the next occurrence.
-              key={occurrence.id}
-              occurrence={occurrence}
-              onNavigate={onNavigate}
-              projectId={projectId as string}
-            />
-          </div>
-        </div>
       </div>
-    </div>
+    </SessionScopeProvider>
   )
 }

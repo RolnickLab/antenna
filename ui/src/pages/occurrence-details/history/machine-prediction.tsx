@@ -1,4 +1,5 @@
 import { ErrorState } from 'components/error-state/error-state'
+import { SessionTaxonLink } from 'components/session-taxon-link/session-taxon-link'
 import { TaxonDetails } from 'components/taxon-details/taxon-details'
 import { useClassificationDetails } from 'data-services/hooks/identifications/useClassificationDetails'
 import {
@@ -226,6 +227,7 @@ const PredictionRow = ({
           >
             <TaxonDetails compact taxon={taxon} />
           </Link>
+          <SessionTaxonLink taxonId={taxon.id} taxonName={taxon.name} />
         </div>
         {children}
       </div>

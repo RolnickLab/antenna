@@ -589,6 +589,7 @@ const CaptureDetections = ({
                       label: detection.label,
                       score: detection.score,
                       scoreLabel: detection.scoreLabel,
+                      taxonId: detection.taxonId,
                     }}
                     onDismiss={() =>
                       setDismissed(detection.occurrenceId as string, true)

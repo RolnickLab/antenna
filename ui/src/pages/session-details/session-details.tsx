@@ -1,4 +1,5 @@
 import { ErrorState } from 'components/error-state/error-state'
+import { SessionScopeProvider } from 'components/session-taxon-link/session-taxon-link'
 import { useCaptureDetails } from 'data-services/hooks/captures/useCaptureDetails'
 import { useSessionDetails } from 'data-services/hooks/sessions/useSessionDetails'
 import { useSessionTimeline } from 'data-services/hooks/sessions/useSessionTimeline'
@@ -136,7 +137,10 @@ const Content = ({ session }: { session: SessionDetails }) => {
   }
 
   return (
-    <>
+    <SessionScopeProvider
+      projectId={projectId as string}
+      sessionId={session.id}
+    >
       <PageHeader
         title={session.label}
         subTitle={translate(STRING.RESULTS_CAPTURES, {
@@ -274,7 +278,7 @@ const Content = ({ session }: { session: SessionDetails }) => {
           />
         </div>
       </div>
-    </>
+    </SessionScopeProvider>
   )
 }
 
