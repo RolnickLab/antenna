@@ -31,6 +31,8 @@ export const useSort = (defaultSort?: TableSortSettings) => {
 
   return {
     sort: sort ?? defaultSort,
+    // The sort the user picked (from the URL), or undefined while the default applies.
+    selectedSort: sort,
     setSort,
   }
 }

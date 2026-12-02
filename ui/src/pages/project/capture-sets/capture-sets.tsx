@@ -11,7 +11,7 @@ import { NewEntityDialog } from 'pages/project/entities/new-entity-dialog'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { usePagination } from 'utils/usePagination'
 import { UserPermission } from 'utils/user/types'
 import { columns } from './capture-set-columns'
@@ -85,9 +85,9 @@ export const CaptureSets = () => {
         />
       </PageHeader>
       <Table
-        columns={tableColumns.filter(
-          (column) => column.id === 'actions' || !!columnSettings[column.id]
-        )}
+        columns={getVisibleColumns(tableColumns, columnSettings, sort, [
+          'actions',
+        ])}
         error={error}
         isLoading={isLoading}
         items={captureSets}

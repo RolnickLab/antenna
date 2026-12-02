@@ -21,7 +21,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { APP_ROUTES, DOCS_LINKS } from 'utils/constants'
 import { getAppRoute } from 'utils/getAppRoute'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { useFilters } from 'utils/useFilters'
 import { usePagination } from 'utils/usePagination'
 import { useUser } from 'utils/user/userContext'
@@ -51,7 +51,7 @@ export const Occurrences = () => {
       ['updated-at']: true,
     }
   )
-  const { sort, setSort } = useSort({
+  const { sort, selectedSort, setSort } = useSort({
     field: 'updated_at',
     order: 'desc',
   })
@@ -172,8 +172,10 @@ export const Occurrences = () => {
           </PageHeader>
           {selectedView === 'table' && (
             <Table
-              columns={tableColumns.filter(
-                (column) => !!columnSettings[column.id]
+              columns={getVisibleColumns(
+                tableColumns,
+                columnSettings,
+                selectedSort
               )}
               error={error}
               isLoading={!id && isLoading}

@@ -11,7 +11,7 @@ import { PipelineDetailsDialog } from 'pages/pipeline-details/pipeline-details-d
 import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { usePagination } from 'utils/usePagination'
 import { columns } from './pipelines-columns'
 
@@ -53,10 +53,14 @@ export const Pipelines = () => {
         />
       </PageHeader>
       <Table
-        columns={columns(
-          projectId as string,
-          project?.settings.defaultProcessingPipeline?.id
-        ).filter((column) => !!columnSettings[column.id])}
+        columns={getVisibleColumns(
+          columns(
+            projectId as string,
+            project?.settings.defaultProcessingPipeline?.id
+          ),
+          columnSettings,
+          sort
+        )}
         error={error}
         isLoading={isLoading}
         items={pipelines}
