@@ -1,5 +1,6 @@
 import datetime
 
+import numpy as np
 import pydantic
 from django.test import SimpleTestCase
 
@@ -8,6 +9,7 @@ from ami.ml.post_processing.tracking.matching import (
     Appearance,
     TopLabel,
     captures_too_far_apart,
+    cosine_similarity,
     crowding_multiplier,
     labels_conflict,
     pair_cost,
@@ -192,3 +194,41 @@ class TestAppearanceTerms(SimpleTestCase):
         appearance = Appearance(vectors={1: [1.0, 0.0], 2: [0.0, 1.0]})
         config = _config(appearance_min_similarity=0.47, cost_threshold=99)
         self.assertEqual(select_links([(1, BOX)], [(2, BOX)], DIAG, config, appearance), [])
+
+
+class TestCosineSimilarityInputs(SimpleTestCase):
+    """Vectors compare the same whether they arrive as lists, numpy arrays or pgvector objects.
+
+    The database driver returns the half-precision embedding column as a ``pgvector.HalfVector``,
+    which numpy cannot convert on its own. A regression shows up as a TypeError during tracking.
+    """
+
+    A = [1.0, 0.0, 1.0]
+    B = [1.0, 1.0, 0.0]
+    EXPECTED = 0.5
+
+    def test_lists(self):
+        self.assertAlmostEqual(cosine_similarity(self.A, self.B), self.EXPECTED)
+
+    def test_numpy_arrays(self):
+        self.assertAlmostEqual(cosine_similarity(np.array(self.A), np.array(self.B)), self.EXPECTED)
+
+    def test_pgvector_half_vectors(self):
+        pgvector = self._pgvector()
+        self.assertAlmostEqual(
+            cosine_similarity(pgvector.HalfVector(self.A), pgvector.HalfVector(self.B)), self.EXPECTED, places=3
+        )
+
+    def test_pgvector_full_and_sparse_vectors(self):
+        pgvector = self._pgvector()
+        self.assertAlmostEqual(cosine_similarity(pgvector.Vector(self.A), self.B), self.EXPECTED, places=5)
+        self.assertAlmostEqual(
+            cosine_similarity(pgvector.SparseVector(self.A), np.array(self.B)), self.EXPECTED, places=5
+        )
+
+    def _pgvector(self):
+        try:
+            import pgvector
+        except ImportError:
+            self.skipTest("pgvector is not installed")
+        return pgvector

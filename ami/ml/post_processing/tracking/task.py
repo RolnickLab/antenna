@@ -31,7 +31,7 @@ from ami.ml.post_processing.base import BasePostProcessingTask
 
 from .chains import MergeGroup, merge_groups
 from .config import TrackingConfig
-from .matching import Appearance, TopLabel, captures_too_far_apart, image_diagonal, select_links
+from .matching import Appearance, TopLabel, as_float_array, captures_too_far_apart, image_diagonal, select_links
 from .results import TrackingResultData
 from .sessions import lock_sessions
 from .stats import Label, occurrence_figures
@@ -162,7 +162,9 @@ def load_appearance(detection_ids: Sequence[int], config: TrackingConfig) -> App
         rows = DetectionEmbedding.objects.for_algorithm(config.feature_extraction_algorithm_id).filter(
             detection_id__in=detection_ids
         )
-        vectors = dict(rows.values_list("detection_id", "vector"))
+        vectors = {
+            detection_id: as_float_array(vector) for detection_id, vector in rows.values_list("detection_id", "vector")
+        }
     labels: dict[int, TopLabel] = {}
     if config.species_label_algorithm_id is not None and config.species_conflict_penalty > 0:
         best: dict[int, tuple[int, float]] = {}

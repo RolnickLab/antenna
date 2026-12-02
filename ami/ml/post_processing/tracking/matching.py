@@ -8,6 +8,7 @@ How detections look is passed separately, as an ``Appearance`` keyed by detectio
 import dataclasses
 import datetime
 import math
+import typing
 from collections.abc import Mapping, Sequence
 
 import numpy as np
@@ -35,10 +36,22 @@ class Appearance:
     labels: Mapping[int, TopLabel] = dataclasses.field(default_factory=dict)
 
 
-def cosine_similarity(v1: Sequence[float], v2: Sequence[float]) -> float:
+def as_float_array(vector: typing.Any) -> np.ndarray:
+    """A feature vector as a float numpy array, whatever form the database driver returned it in.
+
+    The ``pgvector`` package returns its own ``HalfVector``, ``Vector`` or ``SparseVector`` objects,
+    which numpy cannot convert directly, so their ``to_numpy()`` is used. Lists and arrays pass through.
+    """
+    to_numpy = getattr(vector, "to_numpy", None)
+    if callable(to_numpy):
+        vector = to_numpy()
+    return np.asarray(vector, dtype=float)
+
+
+def cosine_similarity(v1: typing.Any, v2: typing.Any) -> float:
     """Cosine similarity of two feature vectors, limited to 0..1."""
-    a = np.asarray(v1, dtype=float)
-    b = np.asarray(v2, dtype=float)
+    a = as_float_array(v1)
+    b = as_float_array(v2)
     if a.shape != b.shape:
         # Vectors of different lengths come from different extractors and are not comparable.
         raise ValueError(f"Cannot compare vectors of shapes {a.shape} and {b.shape}")
