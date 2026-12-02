@@ -1,7 +1,7 @@
 import { useOccurrencePath } from 'data-services/hooks/occurrences/useOccurrencePath'
 import { SessionDetails } from 'data-services/models/session-details'
 import { TimelineTick } from 'data-services/models/timeline-tick'
-import { BasicTooltip, CONSTANTS } from 'nova-ui-kit'
+import { BasicTooltip } from 'nova-ui-kit'
 import { MouseEvent, useMemo, useState } from 'react'
 import { getFormatedTimeString } from 'utils/date/getFormatedTimeString/getFormatedTimeString'
 import { STRING, translate } from 'utils/language'
@@ -10,14 +10,6 @@ import {
   buildOccurrenceTimeline,
   getDurationLabel,
 } from './occurrence-timeline'
-
-// Nova's Emerald first: the plot's detection spikes are blue, so a blue lane would blend in.
-const LANE_COLORS = [
-  CONSTANTS.COLORS.success[500],
-  CONSTANTS.COLORS.warning[600],
-  CONSTANTS.COLORS.alert[700],
-  CONSTANTS.COLORS.primary[500],
-]
 
 // Each block reaches this far past its outer spikes, so a lone frame stays visible.
 const BLOCK_PADDING_PX = 3
@@ -43,10 +35,9 @@ export const OccurrenceTimelineMarkers = ({
       <span className="sr-only" role="status">
         {announcement}
       </span>
-      {occurrenceIds.map((occurrenceId, index) => (
+      {occurrenceIds.map((occurrenceId) => (
         <OccurrenceLane
           key={occurrenceId}
-          color={LANE_COLORS[index % LANE_COLORS.length]}
           occurrenceId={occurrenceId}
           onAnnounce={setAnnouncement}
           {...props}
@@ -83,14 +74,12 @@ const getClickedFrame = (
 }
 
 const OccurrenceLane = ({
-  color,
   occurrenceId,
   onAnnounce,
   session,
   setActiveCaptureId,
   timeline,
 }: Omit<OccurrenceTimelineMarkersProps, 'occurrenceIds'> & {
-  color: string
   occurrenceId: string
   onAnnounce: (announcement: string) => void
 }) => {
@@ -152,7 +141,7 @@ const OccurrenceLane = ({
             aria-label={`${block.label}. ${translate(
               STRING.TIMELINE_OCCURRENCE_ACTIVATE
             )}`}
-            className="absolute inset-y-0 rounded-sm pointer-events-auto transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground"
+            className="absolute inset-y-0 rounded-sm bg-neutral-600 pointer-events-auto transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground"
             onClick={(event) => {
               const frame = getClickedFrame(block.frames, event)
 
@@ -165,7 +154,6 @@ const OccurrenceLane = ({
               setActiveCaptureId(frame.captureId)
             }}
             style={{
-              backgroundColor: color,
               left: `calc(${block.left}% - ${BLOCK_PADDING_PX}px)`,
               width: `calc(${block.right - block.left}% + ${
                 2 * BLOCK_PADDING_PX
