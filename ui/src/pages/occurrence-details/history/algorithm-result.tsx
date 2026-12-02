@@ -4,6 +4,7 @@ import {
 } from 'components/model-ref-value/model-ref-value'
 import {
   AlgorithmResultEntry,
+  convertHistoryTaxon,
   getJobConfigField,
   getJobConfigFields,
   getResultKindLabel,
@@ -13,14 +14,16 @@ import {
 } from 'data-services/models/occurrence-history'
 import { OccurrenceDetails as Occurrence } from 'data-services/models/occurrence-details'
 import { FilterIcon, LucideIcon, RouteIcon, RulerIcon } from 'lucide-react'
-import { BasicTooltip, IdentificationCard } from 'nova-ui-kit'
 import { useParams } from 'react-router-dom'
 import { getModelRefLabel } from 'utils/model-references'
-import { getFormatedDateTimeString } from 'utils/date/getFormatedDateTimeString/getFormatedDateTimeString'
 import { STRING, translate } from 'utils/language'
 import { UserInfo } from 'utils/user/types'
-import { HistoryStat, HistoryStats, HistoryTime } from './history-stats'
-import { MachinePrediction } from './machine-prediction'
+import { HistoryStat, HistoryStats } from './history-stats'
+import {
+  CollapsibleResultCard,
+  MachinePrediction,
+  TaxonRow,
+} from './machine-prediction'
 
 const KIND_ICONS: Record<AlgorithmResultEntry['kind'], LucideIcon> = {
   class_masking: FilterIcon,
@@ -343,24 +346,39 @@ export const AlgorithmResult = ({
     )
   }
 
-  return (
-    <div>
-      <HistoryTime
-        label={getFormatedDateTimeString({ date: new Date(entry.timestamp) })}
-      />
-      <IdentificationCard
-        avatar={
-          <BasicTooltip content={header.avatarTooltip}>
-            <span className="flex items-center justify-center">
-              {header.avatar}
-            </span>
-          </BasicTooltip>
-        }
-        subTitle={header.subTitle}
-        title={header.title}
+  // Entries without a classification, such as tracking, show the determination and the run's details.
+  // The determination is backed by the occurrence's best prediction of that taxon, when it has one.
+  const determination = entry.determination_after ?? entry.determination_before
+  const backingPrediction = determination
+    ? occurrence.machinePredictions
+        .filter((p) => p.taxon.id === `${determination.id}`)
+        .sort((a, b) => b.score - a.score)[0]
+    : undefined
+  if (backingPrediction) {
+    return (
+      <MachinePrediction
+        {...header}
+        currentUser={currentUser}
+        identification={backingPrediction}
+        occurrence={occurrence}
+        timestamp={entry.timestamp}
       >
         <HistoryStats stats={stats} />
-      </IdentificationCard>
-    </div>
+      </MachinePrediction>
+    )
+  }
+
+  return (
+    <CollapsibleResultCard
+      {...header}
+      firstRow={
+        determination ? (
+          <TaxonRow taxon={convertHistoryTaxon(determination)} />
+        ) : undefined
+      }
+      timestamp={entry.timestamp}
+    >
+      {() => <HistoryStats stats={stats} />}
+    </CollapsibleResultCard>
   )
 }
