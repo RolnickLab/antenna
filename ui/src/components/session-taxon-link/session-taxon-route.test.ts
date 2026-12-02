@@ -12,15 +12,15 @@ jest.mock('utils/constants', () => ({
 describe('getSessionTaxonRoute', () => {
   it('opens the occurrence list filtered by both the session and the taxon', () => {
     const route = getSessionTaxonRoute({
-      projectId: '8',
-      sessionId: '89',
-      taxonId: '1339',
+      projectId: '1',
+      sessionId: '2',
+      taxonId: '3',
     })
     const [path, query] = route.split('?')
     const params = new URLSearchParams(query)
 
-    expect(path).toBe('/projects/8/occurrences')
-    expect(params.get('event')).toBe('89')
-    expect(params.get('taxon')).toBe('1339')
+    expect(path).toBe('/projects/1/occurrences')
+    expect(params.get('event')).toBe('2')
+    expect(params.get('taxon')).toBe('3')
   })
 })
