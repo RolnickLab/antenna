@@ -13,7 +13,7 @@ import {
 } from 'nova-ui-kit'
 import { useParams } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { useFilters } from 'utils/useFilters'
 import { usePagination } from 'utils/usePagination'
 import { useSelectedView } from 'utils/useSelectedView'
@@ -33,7 +33,10 @@ export const Sessions = () => {
     occurrences: true,
     species: true,
   })
-  const { sort, setSort } = useSort({ field: 'start', order: 'desc' })
+  const { sort, selectedSort, setSort } = useSort({
+    field: 'start',
+    order: 'desc',
+  })
   const { pagination, setPage } = usePagination()
   const { filters } = useFilters()
   const { sessions, total, isLoading, isFetching, error } = useSessions({
@@ -89,8 +92,10 @@ export const Sessions = () => {
               error={error}
               items={sessions}
               isLoading={isLoading}
-              columns={tableColumns.filter(
-                (column) => !!columnSettings[column.id]
+              columns={getVisibleColumns(
+                tableColumns,
+                columnSettings,
+                selectedSort
               )}
               sortable
               sortSettings={sort}

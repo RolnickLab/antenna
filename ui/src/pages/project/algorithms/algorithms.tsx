@@ -10,7 +10,7 @@ import { AlgorithmDetailsDialog } from 'pages/algorithm-details/algorithm-detail
 import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { usePagination } from 'utils/usePagination'
 import { columns } from './algorithms-columns'
 
@@ -56,7 +56,7 @@ export const Algorithms = () => {
         />
       </PageHeader>
       <Table
-        columns={tableColumns.filter((column) => !!columnSettings[column.id])}
+        columns={getVisibleColumns(tableColumns, columnSettings, sort)}
         error={error}
         isLoading={isLoading}
         items={algorithms}

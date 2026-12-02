@@ -15,7 +15,7 @@ import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { DOCS_LINKS } from 'utils/constants'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { useFilters } from 'utils/useFilters'
 import { usePagination } from 'utils/usePagination'
 import { UserPermission } from 'utils/user/types'
@@ -41,7 +41,7 @@ export const Captures = () => {
   })
   const { selectedView, setSelectedView } = useSelectedView('table')
   const { filters } = useFilters()
-  const { sort, setSort } = useSort({
+  const { sort, selectedSort, setSort } = useSort({
     field: 'timestamp',
     order: 'desc',
   })
@@ -109,8 +109,11 @@ export const Captures = () => {
         </PageHeader>
         {selectedView === 'table' && (
           <Table
-            columns={tableColumns.filter(
-              (column) => column.id === 'actions' || !!columnSettings[column.id]
+            columns={getVisibleColumns(
+              tableColumns,
+              columnSettings,
+              selectedSort,
+              ['actions']
             )}
             error={error}
             isLoading={isLoading}

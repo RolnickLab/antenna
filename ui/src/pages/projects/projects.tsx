@@ -16,7 +16,7 @@ import { DOCS_LINKS } from 'utils/constants'
 import { STRING, translate } from 'utils/language'
 import { usePagination } from 'utils/usePagination'
 import { useSearch } from 'utils/useSearch'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { UserPermission } from 'utils/user/types'
 import { useUser } from 'utils/user/userContext'
 import { useUserInfo } from 'utils/user/userInfoContext'
@@ -57,7 +57,7 @@ export const Projects = () => {
     'created-at': false,
     'updated-at': false,
   })
-  const { sort, setSort } = useSort()
+  const { sort, selectedSort, setSort } = useSort()
   const { pagination, setPage } = usePagination({ perPage: 40 })
   const { search, setSearch } = useSearch()
   const filters = [
@@ -160,7 +160,7 @@ export const Projects = () => {
         </div>
       ) : layout === 'table' ? (
         <Table
-          columns={columns.filter((column) => !!columnSettings[column.id])}
+          columns={getVisibleColumns(columns, columnSettings, selectedSort)}
           error={error}
           isLoading={isLoading}
           items={projects}
