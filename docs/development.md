@@ -168,6 +168,104 @@ The local environment uses a local PostgreSQL database in a Docker container.
 
     docker compose run --rm django python manage.py migrate
 
+## Updating Postgres version
+
+When running an update for a dev box, steps must be taken if the Postgres version changes.
+
+### Setup
+
+With a dev box, the docker-compose stack and the docker-compose.ci stack are both used at different times for running or testing. Do these steps with values of DC for each stack. For normal use, data does not need to be saved for the CI stack.
+
+```
+# For the normal stack
+DC="docker compose"
+# For the CI stack
+# DC="docker compose -f docker-compose.ci.yml"
+```
+
+### To update and discard any data
+
+You can of course just remove all of your docker assets and build again, but this updates in place while removing the old database.
+
+Before updating, stop the stack and remove volumes.
+
+```
+$DC down -v
+```
+
+Update source to get the version using Postgres 18 however you do that, for example with a git pull.
+
+Build the postgres container.
+
+```
+$DC up -d --build postgres
+```
+
+Start the stack to run Antenna.
+
+```
+$DC up -d
+```
+
+### To update and save data
+
+Saving data isn't needed or desired for the CI stack.
+
+To keep the existing Postgres data, dump the database with the old version of Postgres, start the new version of Postgres on a fresh volume, and restore the dump into it.
+
+#### Optionally back up data
+
+To avoid losing data if anything goes wrong, optionally back up as described in "Backup and Restore". Do this before updating the source version.
+
+#### Stop the stack
+
+```
+$DC down
+```
+
+#### Dump the database to the host
+
+Do this before updating the source version.
+
+```
+$DC stop                              # so nothing writes during the dump
+$DC up -d postgres
+$DC exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > ami-pg16.dump
+$DC exec -T postgres pg_restore -l < ami-pg16.dump | head   # check the dump is readable
+```
+
+This writes the dump to a file on the host, not to the backups volume. The backups volume does not need to be converted.
+
+#### Remove the old data volume
+
+Do this before updating the source version.
+
+```
+$DC down
+docker volume rm antenna_ami_local_postgres_data          # for dev stack
+docker volume rm antenna-ci_ami_ci_postgres_data          # for CI stack
+```
+
+If your project name differs, `docker volume ls` shows the correct name. The separate backups volume (`ami_local_postgres_data_backups`) is left alone.
+
+#### Update source, start Postgres, and restore
+
+Update source to get the version using the target Postgres version.
+
+Build the new postgres image and wait for it to be ready.
+
+```
+$DC up -d --build postgres
+until $DC exec -T postgres pg_isready -q -h 127.0.0.1; do sleep 1; done
+```
+
+Restore and start the rest of the stack.
+
+```
+$DC exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --exit-on-error' < ami-pg16.dump
+$DC up -d
+```
+
 ## Local packages
 
 All backend packages are installed in the docker containers, however for faster auto-completion and intellisense, you can install them on the host machine:
