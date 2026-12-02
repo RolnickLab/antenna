@@ -54,55 +54,14 @@ export const MachinePrediction = ({
   timestamp?: string
   title?: string
 }) => {
-  const [open, setOpen] = useState(false)
   const navigate = useNavigate()
   const { projectId } = useParams()
-  const formattedTime = getFormatedDateTimeString({
-    date: new Date(timestamp ?? identification.createdAt),
-  })
 
   return (
-    <div>
-      <span className="block mb-2 mr-2 text-right text-muted-foreground body-overline-small normal-case">
-        {formattedTime}
-      </span>
-      <IdentificationCard
-        avatar={
-          <BasicTooltip
-            content={avatarTooltip ?? translate(STRING.MACHINE_PREDICTION)}
-          >
-            <span className="flex items-center justify-center">
-              {avatar ?? <img alt="" src={machineAvatar} />}
-            </span>
-          </BasicTooltip>
-        }
-        collapsible
-        collapsibleTriggerTooltip={getExpandTooltip(open)}
-        onOpenChange={setOpen}
-        open={open}
-        subTitle={
-          subTitle ??
-          (identification.terminal
-            ? translate(STRING.TERMINAL_CLASSIFICATION)
-            : translate(STRING.INTERMEDIATE_CLASSIFICATION))
-        }
-        title={
-          title ??
-          identification.algorithm?.name ??
-          translate(STRING.MACHINE_SUGGESTION)
-        }
-        onTitleClick={
-          identification.algorithm
-            ? () =>
-                navigate(
-                  APP_ROUTES.ALGORITHM_DETAILS({
-                    projectId: projectId as string,
-                    algorithmId: identification.algorithm?.id,
-                  })
-                )
-            : undefined
-        }
-      >
+    <CollapsibleResultCard
+      avatar={avatar ?? <img alt="" src={machineAvatar} />}
+      avatarTooltip={avatarTooltip ?? translate(STRING.MACHINE_PREDICTION)}
+      firstRow={
         <AgreeablePredictionRow
           applied={identification.applied}
           currentUser={currentUser}
@@ -111,38 +70,122 @@ export const MachinePrediction = ({
           score={identification.score}
           taxon={identification.taxon}
         />
-        <Collapsible.Root open={open} onOpenChange={setOpen}>
-          <Collapsible.Content>
-            <MorePredictions
-              currentUser={currentUser}
-              occurrence={occurrence}
-              open={open}
-              predictionId={identification.id}
-              shownTaxonId={identification.taxon.id}
-              showEmpty={!children}
+      }
+      onTitleClick={
+        identification.algorithm
+          ? () =>
+              navigate(
+                APP_ROUTES.ALGORITHM_DETAILS({
+                  projectId: projectId as string,
+                  algorithmId: identification.algorithm?.id,
+                })
+              )
+          : undefined
+      }
+      subTitle={
+        subTitle ??
+        (identification.terminal
+          ? translate(STRING.TERMINAL_CLASSIFICATION)
+          : translate(STRING.INTERMEDIATE_CLASSIFICATION))
+      }
+      timestamp={timestamp ?? identification.createdAt}
+      title={
+        title ??
+        identification.algorithm?.name ??
+        translate(STRING.MACHINE_SUGGESTION)
+      }
+    >
+      {(open) => (
+        <>
+          <MorePredictions
+            currentUser={currentUser}
+            occurrence={occurrence}
+            open={open}
+            predictionId={identification.id}
+            shownTaxonId={identification.taxon.id}
+            showEmpty={!children}
+          />
+          {job ? (
+            <HistoryStats
+              stats={[
+                {
+                  label: translate(STRING.FIELD_LABEL_JOB),
+                  value: (
+                    <ModelRefValue
+                      projectId={projectId as string}
+                      reference={job}
+                    />
+                  ),
+                },
+              ]}
             />
-            {job ? (
-              <HistoryStats
-                stats={[
-                  {
-                    label: translate(STRING.FIELD_LABEL_JOB),
-                    value: (
-                      <ModelRefValue
-                        projectId={projectId as string}
-                        reference={job}
-                      />
-                    ),
-                  },
-                ]}
-              />
-            ) : null}
-            {children}
-          </Collapsible.Content>
+          ) : null}
+          {children}
+        </>
+      )}
+    </CollapsibleResultCard>
+  )
+}
+
+/**
+ * A timeline card that is closed by default and opens to show its details. The first row stays
+ * visible; the details render inside the collapsible content and receive the open state.
+ */
+export const CollapsibleResultCard = ({
+  avatar,
+  avatarTooltip,
+  children,
+  firstRow,
+  onTitleClick,
+  subTitle,
+  timestamp,
+  title,
+}: {
+  avatar: ReactNode
+  avatarTooltip: string
+  children: (open: boolean) => ReactNode
+  /** The row shown while the card is closed, such as a taxon. */
+  firstRow?: ReactNode
+  onTitleClick?: () => void
+  subTitle?: string
+  timestamp: string
+  title: string
+}) => {
+  const [open, setOpen] = useState(false)
+  const formattedTime = getFormatedDateTimeString({ date: new Date(timestamp) })
+
+  return (
+    <div>
+      <span className="block mb-2 mr-2 text-right text-muted-foreground body-overline-small normal-case">
+        {formattedTime}
+      </span>
+      <IdentificationCard
+        avatar={
+          <BasicTooltip content={avatarTooltip}>
+            <span className="flex items-center justify-center">{avatar}</span>
+          </BasicTooltip>
+        }
+        collapsible
+        collapsibleTriggerTooltip={getExpandTooltip(open)}
+        onOpenChange={setOpen}
+        onTitleClick={onTitleClick}
+        open={open}
+        subTitle={subTitle}
+        title={title}
+      >
+        {firstRow}
+        <Collapsible.Root open={open} onOpenChange={setOpen}>
+          <Collapsible.Content>{children(open)}</Collapsible.Content>
         </Collapsible.Root>
       </IdentificationCard>
     </div>
   )
 }
+
+/** A taxon row without a score or agree actions, for entries that have no prediction to agree with. */
+export const TaxonRow = ({ taxon }: { taxon: Taxon }) => (
+  <PredictionRow taxon={taxon} />
+)
 
 const PredictionRow = ({
   applied,
@@ -152,7 +195,8 @@ const PredictionRow = ({
 }: {
   applied?: boolean
   children?: ReactNode
-  score: number
+  /** Left out for a taxon that did not come from a classifier. */
+  score?: number
   taxon: Taxon
 }) => {
   const { projectId } = useParams()
@@ -161,15 +205,17 @@ const PredictionRow = ({
     <IdentificationDetails applied={applied} className="border-border border-t">
       <div className="w-full flex flex-col items-end gap-4">
         <div className="w-full flex items-center gap-4">
-          <BasicTooltip
-            content={translate(STRING.MACHINE_PREDICTION_SCORE, {
-              score: `${score}`,
-            })}
-          >
-            <div className="px-1">
-              <IdentificationScore confidenceScore={score} />
-            </div>
-          </BasicTooltip>
+          {score !== undefined ? (
+            <BasicTooltip
+              content={translate(STRING.MACHINE_PREDICTION_SCORE, {
+                score: `${score}`,
+              })}
+            >
+              <div className="px-1">
+                <IdentificationScore confidenceScore={score} />
+              </div>
+            </BasicTooltip>
+          ) : null}
           <Link
             to={getAppRoute({
               to: APP_ROUTES.TAXON_DETAILS({
