@@ -8,6 +8,8 @@ from django.core import exceptions
 from django.core.files.storage import default_storage
 from django.db import connection, models, transaction
 from django.db.models import OuterRef, Prefetch, Q
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Cast
 from django.db.models.query import QuerySet
 from django.forms import BooleanField, CharField, IntegerField
 from django.shortcuts import get_object_or_404, redirect
@@ -40,6 +42,7 @@ from ami.main.models_future.identifications import create_identifications_batch,
 from ami.main.models_future.occurrence import model_agreement_for_project, top_identifiers_for_project
 from ami.ml.embeddings.reader import algorithm_with_most_vectors, representative_embeddings
 from ami.ml.models.algorithm import Algorithm
+from ami.ml.models.algorithm_result import AlgorithmResult
 from ami.ml.serializers import AlgorithmSerializer
 from ami.utils.fields import url_boolean_param
 from ami.utils.requests import get_default_classification_threshold
@@ -1536,6 +1539,8 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         "first_appearance_timestamp",
         "first_appearance_time",
         "duration",
+        "path_length",
+        "label_agreement",
         "deployment",
         "determination",
         "determination__name",
@@ -1584,6 +1589,10 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         qs = qs.apply_default_filters(project, self.request, keep_pk=seed_id)  # type: ignore
         if self.action == "list":
             qs = qs.with_list_prefetches()  # type: ignore
+            qs = qs.annotate(
+                path_length=self._latest_tracking_figure("path_length"),
+                label_agreement=self._latest_tracking_figure("label_agreement"),
+            )
         else:
             qs = qs.with_detail_prefetches()  # type: ignore
 
@@ -1591,6 +1600,20 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
             qs = self._order_by_visual_similarity(qs, project, seed_id, descending=ordering.startswith("-"))
 
         return qs
+
+    @staticmethod
+    def _latest_tracking_figure(key: str) -> models.Subquery:
+        """One figure from the occurrence's newest tracking result, such as ``path_length`` or ``label_agreement``.
+
+        Occurrences without a tracking result, or whose result lacks the figure, get null, which the
+        ordering filter sorts last.
+        """
+        latest = (
+            AlgorithmResult.objects.filter(occurrence=OuterRef("pk"), kind="tracking")
+            .order_by("-timestamp")
+            .annotate(figure=Cast(KeyTextTransform(key, "data"), models.FloatField()))
+        )
+        return models.Subquery(latest.values("figure")[:1], output_field=models.FloatField())
 
     def _order_by_visual_similarity(
         self, qs: QuerySet["Occurrence"], project: Project | None, seed_id: int, descending: bool

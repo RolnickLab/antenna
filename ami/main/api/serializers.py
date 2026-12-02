@@ -1568,6 +1568,10 @@ class OccurrenceListSerializer(DefaultSerializer):
     identifications = OccurrenceIdentificationSerializer(many=True, read_only=True)
     # Only present on a list sorted by visual similarity; see OccurrenceQuerySet.with_visual_similarity.
     visual_similarity = CosineSimilarityField(source="visual_distance", read_only=True)
+    # Only present on a list: the newest tracking result's path length, as a share of the image diagonal.
+    path_length = serializers.FloatField(read_only=True, default=None)
+    # Only present on a list: the share of the newest tracking result's detections labelled as the determination.
+    label_agreement = serializers.FloatField(read_only=True, default=None)
 
     def get_permissions(self, instance, instance_data):
         request: Request = self.context["request"]
@@ -1600,6 +1604,8 @@ class OccurrenceListSerializer(DefaultSerializer):
             "first_appearance_time",
             "duration",
             "duration_label",
+            "path_length",
+            "label_agreement",
             "determination",
             "detections_count",
             "detection_images",
