@@ -26,13 +26,12 @@ from django.db.models.functions import Coalesce
 from django.template.defaultfilters import filesizeformat
 from django.utils import timezone
 from django_pydantic_field import SchemaField
-from guardian.shortcuts import get_perms
 from rest_framework.request import Request
 
 import ami.tasks
 import ami.utils
 from ami.base.fields import DateStringField
-from ami.base.models import BaseModel, BaseQuerySet
+from ami.base.models import BaseModel, BaseQuerySet, project_perms
 from ami.main import charts
 
 # These models and enums must be re-exported so that they are referenced as
@@ -2448,7 +2447,7 @@ class SourceImage(BaseModel):
             return []
 
         custom_perms = set()
-        perms = get_perms(user, project)
+        perms = project_perms(user, project)
         for perm in perms:
             # permissions are in the format "action_modelname"
             if perm.endswith("_sourceimage"):
