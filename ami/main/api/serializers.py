@@ -1549,6 +1549,10 @@ class OccurrenceListSerializer(DefaultSerializer):
     determination_details = serializers.SerializerMethodField()
     best_machine_prediction = serializers.SerializerMethodField()
     identifications = OccurrenceIdentificationSerializer(many=True, read_only=True)
+    # Only present on a list: computed live from the current detections; see LIVE_PATH_LENGTH_SQL in views.
+    path_length = serializers.FloatField(read_only=True, default=None)
+    # Only present on a list: computed live from the current labels; see LIVE_LABEL_AGREEMENT_SQL in views.
+    label_agreement = serializers.FloatField(read_only=True, default=None)
 
     def get_permissions(self, instance, instance_data):
         request: Request = self.context["request"]
@@ -1581,6 +1585,8 @@ class OccurrenceListSerializer(DefaultSerializer):
             "first_appearance_time",
             "duration",
             "duration_label",
+            "path_length",
+            "label_agreement",
             "determination",
             "detections_count",
             "detection_images",

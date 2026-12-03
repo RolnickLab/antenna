@@ -8,6 +8,7 @@ from django.core import exceptions
 from django.core.files.storage import default_storage
 from django.db import models
 from django.db.models import OuterRef, Prefetch, Q
+from django.db.models.expressions import RawSQL
 from django.db.models.query import QuerySet
 from django.forms import BooleanField, CharField, IntegerField
 from django.shortcuts import get_object_or_404, redirect
@@ -1489,6 +1490,60 @@ class OccurrenceFilterSet(FilterSet):
         fields = list(OCCURRENCE_FILTERSET_FIELDS)
 
 
+# The list's movement and label agreement columns are computed live from the occurrence's current
+# detections and classifications, so they follow later edits and human identifications. The tracking
+# card in the occurrence history keeps the figures stored when tracking ran. Both rules match
+# ami/ml/post_processing/tracking/stats.py: only detections with a box count, and figures round to 4 places.
+#
+# Movement: the summed distance between consecutive box centres, in capture order, divided by the diagonal
+# of the largest capture width and height (falling back to the farthest box corner, then 1). Null without boxes.
+LIVE_PATH_LENGTH_SQL = """
+    SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE ROUND((COALESCE(SUM(p.step), 0) / CASE
+        WHEN MAX(p.width) IS NOT NULL AND MAX(p.height) IS NOT NULL THEN SQRT(MAX(p.width) ^ 2 + MAX(p.height) ^ 2)
+        ELSE COALESCE(NULLIF(SQRT(MAX(p.x2) ^ 2 + MAX(p.y2) ^ 2), 0), 1) END)::numeric, 4)::float END
+    FROM (
+        SELECT
+            SQRT((b.cx - LAG(b.cx) OVER w) ^ 2 + (b.cy - LAG(b.cy) OVER w) ^ 2) AS step,
+            b.width, b.height, b.x2, b.y2
+        FROM (
+            SELECT
+                d.id, s.timestamp,
+                ((d.bbox->>0)::float + (d.bbox->>2)::float) / 2 AS cx,
+                ((d.bbox->>1)::float + (d.bbox->>3)::float) / 2 AS cy,
+                (d.bbox->>2)::float AS x2, (d.bbox->>3)::float AS y2,
+                NULLIF(s.width, 0) AS width, NULLIF(s.height, 0) AS height
+            FROM main_detection d JOIN main_sourceimage s ON s.id = d.source_image_id
+            WHERE d.occurrence_id = main_occurrence.id AND d.bbox IS NOT NULL
+        ) b
+        WINDOW w AS (ORDER BY b.timestamp, b.id)
+    ) p
+"""
+# Label agreement: the share of boxed detections whose best classification (terminal first, then highest
+# score, then newest) names the occurrence's current determination, which may come from a human
+# identification. Detections without a classification do not count; null when none has one.
+LIVE_LABEL_AGREEMENT_SQL = """
+    SELECT ROUND(AVG(COALESCE(best.taxon_id = main_occurrence.determination_id, false)::int)::numeric, 4)::float
+    FROM main_detection d
+    CROSS JOIN LATERAL (
+        SELECT c.taxon_id FROM main_classification c WHERE c.detection_id = d.id
+        ORDER BY c.terminal DESC, c.score DESC NULLS LAST, c.created_at DESC, c.id DESC LIMIT 1
+    ) best
+    WHERE d.occurrence_id = main_occurrence.id AND d.bbox IS NOT NULL
+"""
+
+
+class PerOccurrenceSQL(RawSQL):
+    """A correlated subquery on one occurrence, kept out of GROUP BY so it runs once per occurrence.
+
+    The list query groups by the occurrence to count detections. A RawSQL in GROUP BY runs once per
+    joined detection row, which is quadratic in track length. The subquery reads only columns of
+    ``main_occurrence``, which depend on its grouped primary key, so it may stay out of GROUP BY.
+    """
+
+    def get_group_by_cols(self, *args, **kwargs):
+        return []
+
+
 class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
     """
     API endpoint that allows occurrences to be viewed or edited.
@@ -1507,6 +1562,8 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         "first_appearance_timestamp",
         "first_appearance_time",
         "duration",
+        "path_length",
+        "label_agreement",
         "deployment",
         "determination",
         "determination__name",
@@ -1545,6 +1602,10 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         qs = qs.apply_default_filters(project, self.request)  # type: ignore
         if self.action == "list":
             qs = qs.with_list_prefetches()  # type: ignore
+            qs = qs.annotate(
+                path_length=PerOccurrenceSQL(LIVE_PATH_LENGTH_SQL, (), output_field=models.FloatField()),
+                label_agreement=PerOccurrenceSQL(LIVE_LABEL_AGREEMENT_SQL, (), output_field=models.FloatField()),
+            )
         else:
             qs = qs.with_detail_prefetches()  # type: ignore
 
