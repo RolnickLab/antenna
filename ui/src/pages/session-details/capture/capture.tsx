@@ -1,8 +1,10 @@
 import classNames from 'classnames'
-import { DeterminationScore } from 'components/determination-score'
 import { useOccurrenceDetails } from 'data-services/hooks/occurrences/useOccurrenceDetails'
+import { useOccurrencePath } from 'data-services/hooks/occurrences/useOccurrencePath'
 import { CaptureDetection } from 'data-services/models/capture'
-import { Dialog, LoadingSpinner, Tooltip } from 'nova-ui-kit'
+import { PathFrame } from 'data-services/models/occurrence-path'
+import _ from 'lodash'
+import { Dialog, LoadingSpinner, Popover, Tooltip } from 'nova-ui-kit'
 import {
   OccurrenceDetails,
   TABS,
@@ -15,9 +17,17 @@ import {
 } from 'react-zoom-pan-pinch'
 import { SCORE_THRESHOLDS } from 'utils/constants'
 import { STRING, translate } from 'utils/language'
+import { useActiveCaptureId } from '../hooks/useActiveCapture'
 import { useActiveOccurrences } from '../hooks/useActiveOccurrences'
-import { TierSources } from './capture-tiers'
+import { BoxStyle, bboxToPercentStyle } from './bbox'
+import { CaptureGhostTrail } from './capture-ghost-trail'
 import styles from './capture.module.scss'
+import { TierSources } from './capture-tiers'
+import { buildTrail } from './ghost-trail'
+import { OccurrenceToolbar } from './occurrence-toolbar'
+import { PANEL_LAYER } from './panel-layer'
+import { SessionPathStatus } from './session-path-status'
+import { getTrackFrameNavigation } from './track-navigation'
 import { useCaptureTiers } from './useCaptureTiers'
 
 const FALLBACK_RATIO = 16 / 9
@@ -27,32 +37,64 @@ const FALLBACK_RATIO = 16 / 9
 const DEFAULT_MAX_SCALE = 8
 const MAX_OVERZOOM = 2
 
-interface BoxStyle {
-  width: string
-  height: string
-  top: string
-  left: string
-}
+// Long enough for the pointer to cross the gap from a box to the panel under it.
+const HOVER_CLOSE_DELAY_MS = 120
 
 interface CaptureProps {
+  captureDate?: Date
+  captureId?: string
   defaultFilters: boolean
   detections: CaptureDetection[]
   height: number | null
   showDetections?: boolean
+  showPathCrops?: boolean
   sources?: TierSources
   transformRef: React.RefObject<ReactZoomPanPinchRef>
   width: number | null
 }
 
 export const Capture = ({
+  captureDate,
+  captureId,
   defaultFilters,
   detections,
   height,
   showDetections,
+  showPathCrops,
   sources,
   transformRef,
   width,
 }: CaptureProps) => {
+  const { activeOccurrences } = useActiveOccurrences()
+  const { setActiveCaptureId } = useActiveCaptureId()
+
+  // Which occurrence the operator asked to see the path of. Kept while that
+  // occurrence stays selected, so stepping between captures redraws the same path.
+  const [pathOccurrenceId, setPathOccurrenceId] = useState<string>()
+  const shownPathId =
+    pathOccurrenceId && activeOccurrences.includes(pathOccurrenceId)
+      ? pathOccurrenceId
+      : undefined
+  const {
+    path,
+    isLoading: pathLoading,
+    isFetching: pathFetching,
+    error: pathError,
+    refetch: refetchPath,
+  } = useOccurrencePath(shownPathId, !!shownPathId)
+  const isLoadingPath = pathLoading || pathFetching
+  const frameNavigation = useMemo(
+    () =>
+      path?.length
+        ? getTrackFrameNavigation({ captureDate, captureId, path })
+        : undefined,
+    [path, captureDate, captureId]
+  )
+
+  const trail = useMemo(
+    () => (path?.length ? buildTrail(path, captureId, captureDate) : undefined),
+    [path, captureId, captureDate]
+  )
   const wrapperRef = useRef<HTMLDivElement>(null)
   const [naturalSize, setNaturalSize] = useState<{
     width: number
@@ -88,11 +130,13 @@ export const Capture = ({
     return () => observer.disconnect()
   }, [])
 
+  const demand = containerWidth * dpr * scale
+
   useEffect(() => {
     if (containerWidth) {
-      updateDemand(containerWidth * dpr * scale)
+      updateDemand(demand)
     }
-  }, [containerWidth, dpr, scale, updateDemand])
+  }, [containerWidth, demand, updateDemand])
 
   useEffect(() => {
     // Show the spinner whenever the active capture changes; the previous
@@ -109,21 +153,10 @@ export const Capture = ({
   const boxStyles = useMemo(
     () =>
       detections.reduce((result: { [key: string]: BoxStyle }, detection) => {
-        const [boxLeft, boxTop, boxRight, boxBottom] = detection.bbox
-        const boxWidth = boxRight - boxLeft
-        const boxHeight = boxBottom - boxTop
+        const style = bboxToPercentStyle(detection.bbox, width, height)
 
-        // Boxes are in the original image's pixel space and the rendered image
-        // may be a downscaled thumbnail, so only stored dimensions can scale them.
-        if (!width || !height) {
-          return result
-        }
-
-        result[detection.id] = {
-          width: `${(boxWidth / width) * 100}%`,
-          height: `${(boxHeight / height) * 100}%`,
-          top: `${(boxTop / height) * 100}%`,
-          left: `${(boxLeft / width) * 100}%`,
+        if (style) {
+          result[detection.id] = style
         }
 
         return result
@@ -172,7 +205,11 @@ export const Capture = ({
     >
       <TransformWrapper
         maxScale={maxScale}
-        onTransform={(_, state) => setScale(state.scale)}
+        onTransform={(ref, state) => {
+          setScale(state.scale)
+          // The box panels live in a portal and reposition on scroll, not on transforms.
+          ref.instance.wrapperComponent?.dispatchEvent(new Event('scroll'))
+        }}
         ref={transformRef}
       >
         <TransformComponent
@@ -217,15 +254,43 @@ export const Capture = ({
             })}
           >
             {renderOverlay ? <CaptureOverlay boxStyles={boxStyles} /> : null}
+            {trail ? (
+              <CaptureGhostTrail
+                onSelectFrame={setActiveCaptureId}
+                showCrops={showPathCrops}
+                trail={trail}
+              />
+            ) : null}
             <CaptureDetections
               boxStyles={boxStyles}
               defaultFilters={defaultFilters}
               detections={detections}
+              isLoadingPath={isLoadingPath}
+              onHidePath={() => setPathOccurrenceId(undefined)}
+              onShowPath={(occurrenceId) =>
+                occurrenceId === shownPathId
+                  ? refetchPath()
+                  : setPathOccurrenceId(occurrenceId)
+              }
+              path={path}
+              pathError={!!pathError}
+              pathOccurrenceId={shownPathId}
+              shownFrames={trail?.shownCount}
               showDetections={showDetections}
             />
           </div>
         </TransformComponent>
       </TransformWrapper>
+      {shownPathId ? (
+        <SessionPathStatus
+          error={!!pathError}
+          isLoading={isLoadingPath}
+          navigation={frameNavigation}
+          occurrenceId={shownPathId}
+          onDismiss={() => setPathOccurrenceId(undefined)}
+          onSelectCapture={setActiveCaptureId}
+        />
+      ) : null}
       {zoomPercent !== null ? (
         <span className="absolute bottom-2 left-2 px-2.5 py-1 rounded-full bg-neutral-900/70 text-generic-white text-xs tabular-nums pointer-events-none select-none">
           {zoomPercent}%
@@ -280,23 +345,92 @@ const CaptureOverlay = ({
   </svg>
 )
 
+/** What a screen reader hears on a detection box. */
+const getBoxLabel = (detection: CaptureDetection) =>
+  detection.occurrenceId
+    ? translate(
+        detection.score === 1
+          ? STRING.TRACK_BOX_LABEL_VERIFIED
+          : STRING.TRACK_BOX_LABEL,
+        { name: detection.label, score: detection.scoreLabel as string }
+      )
+    : translate(STRING.TRACK_FRAME_DETECTION, { id: detection.id })
+
 const CaptureDetections = ({
   boxStyles,
   defaultFilters,
   detections,
+  isLoadingPath,
+  onHidePath,
+  onShowPath,
+  path,
+  pathError,
+  pathOccurrenceId,
   showDetections,
+  shownFrames,
 }: {
   boxStyles: { [key: number]: BoxStyle }
   defaultFilters: boolean
   detections: CaptureDetection[]
+  isLoadingPath?: boolean
+  onHidePath: () => void
+  onShowPath: (occurrenceId: string) => void
+  path?: PathFrame[]
+  pathError?: boolean
+  pathOccurrenceId?: string
   showDetections?: boolean
+  shownFrames?: number
 }) => {
-  const containerRef = useRef(null)
   const [activeOccurrence, setActiveOccurrence] = useState<string>()
+  // Selected occurrences whose panel was closed with Escape; they stay selected.
+  const [dismissedToolbars, setDismissedToolbars] = useState<string[]>([])
+  const [hoveredBox, setHoveredBox] = useState<string>()
+  const hoverTimeout = useRef<number>()
   const { activeOccurrences, setActiveOccurrences } = useActiveOccurrences()
+
+  useEffect(() => () => window.clearTimeout(hoverTimeout.current), [])
+
+  const hoverBox = (detectionId: string) => {
+    window.clearTimeout(hoverTimeout.current)
+    setHoveredBox(detectionId)
+  }
+
+  const unhoverBox = (detectionId: string) => {
+    window.clearTimeout(hoverTimeout.current)
+    hoverTimeout.current = window.setTimeout(
+      () => setHoveredBox((box) => (box === detectionId ? undefined : box)),
+      HOVER_CLOSE_DELAY_MS
+    )
+  }
+
+  /** How a box is drawn, and whether the panel anchored to it is on screen. */
+  const describeBox = (detection: CaptureDetection) => {
+    const isActive = detection.occurrenceId
+      ? activeOccurrences.includes(detection.occurrenceId)
+      : false
+    const isDismissed =
+      !!detection.occurrenceId &&
+      dismissedToolbars.includes(detection.occurrenceId)
+    // A selected box keeps its panel; any other box borrows it while hovered.
+    const hasPanel = !!detection.occurrenceId && (showDetections || isActive)
+
+    return {
+      isActive,
+      isDismissed,
+      panelOpen:
+        hasPanel && (isActive ? !isDismissed : hoveredBox === detection.id),
+    }
+  }
+
+  const setDismissed = (occurrenceId: string, dismissed: boolean) =>
+    setDismissedToolbars((ids) => [
+      ...ids.filter((id) => id !== occurrenceId),
+      ...(dismissed ? [occurrenceId] : []),
+    ])
 
   const toggleActiveState = (occurrenceId: string) => {
     const isActive = activeOccurrences.includes(occurrenceId)
+    setDismissed(occurrenceId, false)
 
     if (isActive) {
       setActiveOccurrences(
@@ -307,67 +441,146 @@ const CaptureDetections = ({
     }
   }
 
+  // A path is only fetched for a selected occurrence, so asking for one from a
+  // hovered box selects it first.
+  const showPath = (occurrenceId: string) => {
+    if (!activeOccurrences.includes(occurrenceId)) {
+      setActiveOccurrences([...activeOccurrences, occurrenceId])
+    }
+    onShowPath(occurrenceId)
+  }
+
   return (
     <>
-      <div className={styles.detections} ref={containerRef}>
+      <div className={styles.detections}>
         {Object.entries(boxStyles).map(([id, style]) => {
           const detection = detections.find((d) => d.id === id)
 
-          const isActive = detection?.occurrenceId
-            ? activeOccurrences.includes(detection.occurrenceId)
-            : false
-
-          if (!detection || (!showDetections && !isActive)) {
+          if (!detection) {
             return null
           }
 
+          const { isActive, isDismissed, panelOpen } = describeBox(detection)
+
+          if (!showDetections && !isActive) {
+            return null
+          }
+
+          const isClickable = !!detection.occurrenceId
+          const box = (
+            <button
+              aria-label={getBoxLabel(detection)}
+              aria-pressed={detection.occurrenceId ? isActive : undefined}
+              className={classNames(styles.detection, {
+                [styles.active]: isActive,
+                [styles.filtered]:
+                  defaultFilters && !detection.occurrenceMeetsCriteria,
+                [styles.alert]: detection.score < SCORE_THRESHOLDS.ALERT,
+                [styles.warning]: detection.score < SCORE_THRESHOLDS.WARNING,
+                [styles.clickable]: isClickable,
+              })}
+              onClick={() => {
+                if (isActive && isDismissed) {
+                  setDismissed(detection.occurrenceId as string, false)
+                } else if (detection.occurrenceId) {
+                  toggleActiveState(detection.occurrenceId)
+                }
+              }}
+              onMouseEnter={() => hoverBox(detection.id)}
+              onMouseLeave={() => unhoverBox(detection.id)}
+              style={style}
+              // A box a click does nothing to is read where it sits, not tabbed to.
+              tabIndex={isClickable ? 0 : -1}
+              type="button"
+            />
+          )
+
+          // A detection outside any occurrence has only its own reading to show.
+          if (!detection.occurrenceId) {
+            return (
+              <Tooltip.Provider
+                delayDuration={0}
+                disableHoverableContent
+                key={detection.id}
+              >
+                <Tooltip.Root open={hoveredBox === detection.id}>
+                  <Tooltip.Trigger asChild>{box}</Tooltip.Trigger>
+                  <Tooltip.Portal>
+                    <Tooltip.Content
+                      className={classNames(
+                        PANEL_LAYER,
+                        styles.panel,
+                        'pointer-events-none p-3'
+                      )}
+                      collisionPadding={8}
+                      hideWhenDetached
+                      side="bottom"
+                    >
+                      <span className="body-base font-medium">
+                        {detection.label}
+                      </span>
+                    </Tooltip.Content>
+                  </Tooltip.Portal>
+                </Tooltip.Root>
+              </Tooltip.Provider>
+            )
+          }
+
+          const isPathOccurrence = pathOccurrenceId === detection.occurrenceId
+
           return (
-            <Tooltip.Provider key={detection.id} delayDuration={0}>
-              <Tooltip.Root open={isActive ? isActive : undefined}>
-                <Tooltip.Trigger asChild>
-                  <div
-                    style={style}
-                    className={classNames(styles.detection, {
-                      [styles.active]: isActive,
-                      [styles.filtered]: defaultFilters
-                        ? !detection.occurrenceMeetsCriteria
-                        : false,
-                      [styles.alert]: detection.score < SCORE_THRESHOLDS.ALERT,
-                      [styles.warning]:
-                        detection.score < SCORE_THRESHOLDS.WARNING,
-                      [styles.clickable]: !!detection.occurrenceId,
-                    })}
-                    onClick={() => {
-                      if (detection.occurrenceId) {
-                        toggleActiveState(detection?.occurrenceId)
-                      }
-                    }}
-                  />
-                </Tooltip.Trigger>
-                <Tooltip.Content
-                  className="p-3 z-[1]"
-                  collisionBoundary={containerRef?.current}
+            <Popover.Root key={detection.id} open={panelOpen}>
+              <Popover.Trigger asChild>{box}</Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Content
+                  align="center"
+                  className={classNames(
+                    'w-auto p-3 body-small overflow-y-auto max-h-[var(--radix-popover-content-available-height)]',
+                    PANEL_LAYER,
+                    styles.panel
+                  )}
+                  collisionPadding={8}
+                  hideWhenDetached
+                  onEscapeKeyDown={() => {
+                    if (isActive) {
+                      setDismissed(detection.occurrenceId as string, true)
+                    } else {
+                      setHoveredBox(undefined)
+                    }
+                  }}
+                  onMouseEnter={() => hoverBox(detection.id)}
+                  onMouseLeave={() => unhoverBox(detection.id)}
+                  // The panel follows a selection or a hover rather than a deliberate
+                  // open, so it must not pull focus off the capture.
+                  onOpenAutoFocus={(event) => event.preventDefault()}
                   side="bottom"
                 >
-                  <div className="flex flex-col items-start gap-1">
-                    <button
-                      className="body-base text-primary font-medium"
-                      disabled={!detection.occurrenceId}
-                      onClick={() =>
-                        setActiveOccurrence(detection.occurrenceId)
-                      }
-                    >
-                      <span>{detection.label}</span>
-                    </button>
-                    <DeterminationScore
-                      score={detection.score}
-                      scoreLabel={detection.scoreLabel}
-                      verified={detection.score === 1}
-                    />
-                  </div>
-                </Tooltip.Content>
-              </Tooltip.Root>
-            </Tooltip.Provider>
+                  <OccurrenceToolbar
+                    detectionId={detection.id}
+                    isLoadingPath={isLoadingPath && isPathOccurrence}
+                    occurrence={{
+                      id: detection.occurrenceId,
+                      label: detection.label,
+                      score: detection.score,
+                      scoreLabel: detection.scoreLabel,
+                    }}
+                    onDismiss={() =>
+                      setDismissed(detection.occurrenceId as string, true)
+                    }
+                    onHidePath={onHidePath}
+                    onOpenOccurrence={() =>
+                      setActiveOccurrence(detection.occurrenceId)
+                    }
+                    onShowPath={() =>
+                      showPath(detection.occurrenceId as string)
+                    }
+                    path={isPathOccurrence ? path : undefined}
+                    pathError={pathError && isPathOccurrence}
+                    shownFrames={isPathOccurrence ? shownFrames : undefined}
+                  />
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
           )
         })}
         {activeOccurrence ? (
@@ -392,6 +605,9 @@ const OccurrenceDetailsDialog = ({
     TABS.FIELDS
   )
   const { occurrence, isLoading, error } = useOccurrenceDetails(id)
+  const detailsLabel = translate(STRING.ENTITY_DETAILS, {
+    type: _.capitalize(translate(STRING.ENTITY_TYPE_OCCURRENCE)),
+  })
 
   return (
     <Dialog.Root
@@ -407,6 +623,11 @@ const OccurrenceDetailsDialog = ({
         isLoading={isLoading}
         error={error}
       >
+        <div className="sr-only">
+          <Dialog.Header title={occurrence?.displayName ?? detailsLabel}>
+            <Dialog.Description>{detailsLabel}</Dialog.Description>
+          </Dialog.Header>
+        </div>
         {occurrence ? (
           <OccurrenceDetails
             occurrence={occurrence}
