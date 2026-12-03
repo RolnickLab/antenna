@@ -6,7 +6,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("main", "0099_classification_algorithm_result_index"),
+        ("main", "0100_remove_blogpost"),
     ]
 
     operations = [
