@@ -5,11 +5,17 @@ from django.db.models import QuerySet
 from drf_spectacular.utils import extend_schema_field
 from guardian.shortcuts import get_perms
 from rest_framework import serializers
+from rest_framework.fields import SkipField
 from rest_framework.request import Request
 
 from ami.base.fields import DateStringField
 from ami.base.permissions import add_m2m_object_permissions
-from ami.base.serializers import DefaultSerializer, MinimalNestedModelSerializer, reverse_with_params
+from ami.base.serializers import (
+    DefaultSerializer,
+    MinimalNestedModelSerializer,
+    NoObjectPermissionsMixin,
+    reverse_with_params,
+)
 from ami.base.views import get_active_project
 from ami.jobs.models import Job
 from ami.main.models import Tag
@@ -28,6 +34,7 @@ from ..models import (
     Occurrence,
     Page,
     Project,
+    ProjectQuerySet,
     ProjectSettingsMixin,
     S3StorageSource,
     Site,
@@ -270,6 +277,25 @@ class DeploymentNestedSerializer(DefaultSerializer):
         ]
 
 
+class DeviceReferenceSerializer(NoObjectPermissionsMixin, DeviceNestedSerializer):
+    pass
+
+
+class SiteReferenceSerializer(NoObjectPermissionsMixin, SiteNestedSerializer):
+    pass
+
+
+class DeploymentNestedSerializerWithDeviceAndSite(DeploymentNestedSerializer):
+    device = DeviceReferenceSerializer(read_only=True)
+    research_site = SiteReferenceSerializer(read_only=True)
+
+    class Meta(DeploymentNestedSerializer.Meta):
+        fields = DeploymentNestedSerializer.Meta.fields + [
+            "device",
+            "research_site",
+        ]
+
+
 class DeploymentNestedSerializerWithLocationAndCounts(DefaultSerializer):
     class Meta:
         model = Deployment
@@ -304,21 +330,52 @@ class TaxonNoParentNestedSerializer(DefaultSerializer):
         ]
 
 
+class ProjectLocationSerializer(serializers.Serializer):
+    """Where a project's stations are, from ProjectQuerySet.with_location(); null when none has coordinates."""
+
+    latitude = serializers.FloatField(source="centroid_latitude")
+    longitude = serializers.FloatField(source="centroid_longitude")
+
+    def get_attribute(self, instance):
+        # Left out of the response unless the list asked for it with ?with_location.
+        if not hasattr(instance, "centroid_latitude"):
+            raise SkipField
+        return instance if instance.centroid_latitude is not None else None
+
+
 class ProjectListSerializer(DefaultSerializer):
     deployments_count = serializers.IntegerField(read_only=True)
+    captures_count = serializers.IntegerField(read_only=True)
+    occurrences_count = serializers.IntegerField(read_only=True)
+    members_count = serializers.IntegerField(read_only=True)
+    last_capture_timestamp = serializers.DateTimeField(read_only=True)
+    last_occurrence_updated_at = serializers.DateTimeField(read_only=True)
+    last_job_updated_at = serializers.DateTimeField(read_only=True)
+    # Set on the page by add_taxa_counts().
+    taxa_observed_count = serializers.IntegerField(read_only=True)
+    location = ProjectLocationSerializer(source="*", read_only=True)
 
     class Meta:
         model = Project
-        fields = [
+        base_fields = [
             "id",
             "name",
             "description",
             "details",
-            "deployments_count",
             "created_at",
             "updated_at",
             "image",
             "draft",
+        ]
+        # The list always adds the activity dates. The totals and location are added when it asks for
+        # them with ?with_counts or ?with_location and left out otherwise, except deployments_count,
+        # which falls back to the model method.
+        fields = [
+            *base_fields,
+            *ProjectQuerySet.RECENT_ACTIVITY_FIELDS,
+            *ProjectQuerySet.OVERVIEW_COUNT_FIELDS,
+            "taxa_observed_count",
+            "location",
         ]
 
 
@@ -394,7 +451,8 @@ class ProjectSerializer(DefaultSerializer):
 
     class Meta:
         model = Project
-        fields = ProjectListSerializer.Meta.fields + [
+        fields = ProjectListSerializer.Meta.base_fields + [
+            "deployments_count",
             "deployments",
             "summary_data",  # Conditionally included based on with_charts query param
             "owner",
@@ -417,7 +475,7 @@ class SourceImageQuickListSerializer(DefaultSerializer):
 
 
 class EventListSerializer(DefaultSerializer):
-    deployment = DeploymentNestedSerializer(
+    deployment = DeploymentNestedSerializerWithDeviceAndSite(
         read_only=True,
     )
     example_captures = ExampleSourceImageNestedSerializer(many=True, read_only=True)
@@ -788,13 +846,9 @@ class TaxaListTaxonSerializer(TaxonNoParentNestedSerializer):
     pass
 
 
-class CaptureTaxonSerializer(DefaultSerializer):
+class CaptureTaxonSerializer(NoObjectPermissionsMixin, DefaultSerializer):
     parent = TaxonNoParentNestedSerializer(read_only=True)
     parents = TaxonParentSerializer(many=True, read_only=True)
-
-    def get_permissions(self, instance, instance_data):
-        instance_data["user_permissions"] = []
-        return instance_data
 
     class Meta:
         model = Taxon
@@ -1105,6 +1159,7 @@ class ClassificationSerializer(DefaultSerializer):
     algorithm = AlgorithmSerializer(read_only=True)
     top_n = ClassificationPredictionItemSerializer(many=True, read_only=True)
     applied_to = ClassificationAppliedToSerializer(read_only=True)
+    job = serializers.PrimaryKeyRelatedField(read_only=True, help_text="The job that wrote this classification.")
 
     class Meta:
         model = Classification
@@ -1118,6 +1173,7 @@ class ClassificationSerializer(DefaultSerializer):
             "logits",
             "top_n",
             "applied_to",
+            "job",
             "created_at",
             "updated_at",
         ]
@@ -1156,11 +1212,7 @@ class ClassificationListSerializer(DefaultSerializer):
         ]
 
 
-class ClassificationNestedSerializer(ClassificationSerializer):
-    def get_permissions(self, instance, instance_data):
-        instance_data["user_permissions"] = []
-        return instance_data
-
+class ClassificationNestedSerializer(NoObjectPermissionsMixin, ClassificationSerializer):
     class Meta:
         model = Classification
         fields = [
@@ -1263,6 +1315,7 @@ class DetectionSerializer(DefaultSerializer):
         queryset=Algorithm.objects.all(), source="detection_algorithm", write_only=True
     )
     classifications = ClassificationNestedSerializer(many=True, read_only=True)
+    job = serializers.PrimaryKeyRelatedField(read_only=True, help_text="The job that wrote this detection.")
 
     class Meta:
         model = Detection
@@ -1271,13 +1324,14 @@ class DetectionSerializer(DefaultSerializer):
             "detection_algorithm",
             "detection_algorithm_id",
             "classifications",
+            "job",
         ]
 
 
 class SourceImageListSerializer(SourceImageThumbnailSerializer):
     detections_count = serializers.IntegerField(read_only=True)
     detections = CaptureDetectionsSerializer(many=True, read_only=True, source="filtered_detections")
-    deployment = DeploymentNestedSerializer(read_only=True)
+    deployment = DeploymentNestedSerializerWithDeviceAndSite(read_only=True)
     event = EventNestedSerializer(read_only=True)
     project = serializers.PrimaryKeyRelatedField(queryset=Project.objects.all(), required=False)
     # Annotated in SourceImageViewSet.get_queryset (latest detection created_at).
@@ -1555,12 +1609,12 @@ class OccurrenceListSerializer(DefaultSerializer):
         ]
 
     def get_detection_images(self, obj: Occurrence) -> list[str]:
-        from ami.main.models_future.occurrence import detection_image_urls_from_prefetch
+        from ami.main.models_future.occurrences import detection_image_urls_from_prefetch
 
         return detection_image_urls_from_prefetch(obj, limit=self.detection_images_limit)
 
     def get_determination_details(self, obj: Occurrence):
-        from ami.main.models_future.occurrence import best_identification_from_prefetch, best_prediction_from_prefetch
+        from ami.main.models_future.occurrences import best_identification_from_prefetch, best_prediction_from_prefetch
 
         context = self.context
         # Add this occurrence to the context so that the nested serializers can access it
@@ -1594,7 +1648,7 @@ class OccurrenceListSerializer(DefaultSerializer):
         Populated regardless of human verification status, so clients can always show
         the ML result alongside a human-set determination.
         """
-        from ami.main.models_future.occurrence import best_prediction_from_prefetch
+        from ami.main.models_future.occurrences import best_prediction_from_prefetch
 
         context = self.context
         context["occurrence"] = obj
@@ -1663,7 +1717,7 @@ class EventCaptureNestedSerializer(SourceImageThumbnailSerializer):
 
 
 class EventSerializer(DefaultSerializer):
-    deployment = DeploymentNestedSerializer(
+    deployment = DeploymentNestedSerializerWithDeviceAndSite(
         read_only=True,
     )
     deployment_id = serializers.PrimaryKeyRelatedField(

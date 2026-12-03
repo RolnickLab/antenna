@@ -21,7 +21,6 @@ from ami.ml.post_processing.small_size_filter import SmallSizeFilterTask
 from ami.ml.tasks import remove_duplicate_classifications
 
 from .models import (
-    BlogPost,
     Classification,
     Deployment,
     Detection,
@@ -87,11 +86,6 @@ class AdminBase(admin.ModelAdmin):
         self.message_user(request, f"Saving {len(instance_pks)} instances in background in batches of {batch_size}.")
 
     actions = [save_async]
-
-
-@admin.register(BlogPost)
-class BlogPostAdmin(admin.ModelAdmin[BlogPost]):
-    """Admin panel example for ``BlogPost`` model."""
 
 
 @admin.register(Project)
@@ -605,6 +599,8 @@ class ClassificationAdmin(IdSearchAdminMixin, admin.ModelAdmin[Classification]):
     # every taxon / detection / classification — the latter makes the change page
     # unusable on a large database.
     autocomplete_fields = ("detection", "taxon", "algorithm", "category_map", "applied_to")
+    # Algorithm results have no admin to search, so the link is an id input rather than a select.
+    raw_id_fields = ("algorithm_result",)
     # A digit term jumps to that classification by id (IdSearchAdminMixin); text searches taxon name.
     search_fields = ("taxon__name",)
     # Order by -id (indexed PK) rather than the model's -created_at (no index).
