@@ -77,13 +77,24 @@ export const Capture = ({
         ?.occurrenceId
     : undefined
 
+  // Applied once per linked detection, so the user can still deselect it afterwards.
+  const appliedLinkRef = useRef<string>()
+
   useEffect(() => {
-    if (!linkedOccurrenceId || activeOccurrences.includes(linkedOccurrenceId)) {
+    if (!linkedOccurrenceId || appliedLinkRef.current === activeDetectionId) {
       return
     }
 
-    setActiveOccurrences([...activeOccurrences, linkedOccurrenceId])
-  }, [linkedOccurrenceId, activeOccurrences, setActiveOccurrences])
+    appliedLinkRef.current = activeDetectionId
+    if (!activeOccurrences.includes(linkedOccurrenceId)) {
+      setActiveOccurrences([...activeOccurrences, linkedOccurrenceId])
+    }
+  }, [
+    activeDetectionId,
+    linkedOccurrenceId,
+    activeOccurrences,
+    setActiveOccurrences,
+  ])
 
   // Which occurrence the operator asked to see the path of. Kept while that
   // occurrence stays selected, so stepping between captures redraws the same path.
