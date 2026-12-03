@@ -55,18 +55,30 @@ def lca_rank_between(a: TaxonTuple, b: TaxonTuple) -> TaxonRank | None:
     return deepest
 
 
+# Large per-row arrays that no occurrence response shows. Long tracks hold thousands of
+# classifications, so loading these costs seconds.
+_UNSERIALIZED_CLASSIFICATION_FIELDS = ("logits", "scores")
+
+
 def _detections_prefetch(*, ordering: tuple[str, ...], with_source_image: bool) -> Prefetch:
     from ami.main.models import Classification, Detection
 
-    qs = Detection.objects.prefetch_related(
-        Prefetch(
-            "classifications",
-            # applied_to__algorithm: post-processed classifications (class masking,
-            # rank rollup) serialize their provenance parent; pull it here so the
-            # nested applied_to render doesn't issue a query per classification.
-            queryset=Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm"),
+    qs = (
+        Detection.objects.prefetch_related(
+            Prefetch(
+                "classifications",
+                # applied_to__algorithm: post-processed classifications (class masking,
+                # rank rollup) serialize their provenance parent; pull it here so the
+                # nested applied_to render doesn't issue a query per classification.
+                queryset=Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm").defer(
+                    *_UNSERIALIZED_CLASSIFICATION_FIELDS,
+                    *(f"applied_to__{field}" for field in _UNSERIALIZED_CLASSIFICATION_FIELDS),
+                ),
+            )
         )
-    ).order_by(*ordering)
+        .defer("similarity_vector")
+        .order_by(*ordering)
+    )
     if with_source_image:
         qs = qs.select_related("source_image")
     return Prefetch("detections", queryset=qs)
