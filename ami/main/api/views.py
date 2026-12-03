@@ -1,5 +1,6 @@
 import datetime
 import logging
+import typing
 from statistics import mode
 
 from django.conf import settings
@@ -1565,6 +1566,9 @@ LIVE_LABEL_AGREEMENT_SQL = """
 """
 
 
+LIVE_FIGURES_SQL = {"path_length": LIVE_PATH_LENGTH_SQL, "label_agreement": LIVE_LABEL_AGREEMENT_SQL}
+
+
 class PerOccurrenceSQL(RawSQL):
     """A correlated subquery on one occurrence, kept out of GROUP BY so it runs once per occurrence.
 
@@ -1621,11 +1625,34 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
     HISTORY_ACTIONS = ("history",)
 
     def paginate_queryset(self, queryset):
-        """Attach the list's cover images and best predictions to the page, without loading its detections."""
+        """Attach the list's cover images, best predictions and unsorted live figures to the page."""
         page = super().paginate_queryset(queryset)
         if page is not None and self.action == "list":
             attach_list_previews(page)
+            self._attach_live_figures(page, LIVE_FIGURES_SQL.keys() - self._sorted_live_figures())
         return page
+
+    def _sorted_live_figures(self) -> set[str]:
+        """The live figures the list is sorted by. Only these are computed for every row of the project."""
+        ordering = self.request.query_params.get("ordering") or ""
+        return {field.strip().lstrip("-") for field in ordering.split(",")} & LIVE_FIGURES_SQL.keys()
+
+    @staticmethod
+    def _attach_live_figures(page: list["Occurrence"], names: typing.Iterable[str]) -> None:
+        """Compute the named live figures for the page's occurrences only, in one query."""
+        names = sorted(names)
+        if not page or not names:
+            return
+        columns = ", ".join(f"({LIVE_FIGURES_SQL[name]})" for name in names)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT main_occurrence.id, {columns} FROM main_occurrence WHERE main_occurrence.id = ANY(%s)",
+                [[occurrence.pk for occurrence in page]],
+            )
+            figures = {row[0]: row[1:] for row in cursor.fetchall()}
+        for occurrence in page:
+            for name, value in zip(names, figures.get(occurrence.pk, (None,) * len(names))):
+                setattr(occurrence, name, value)
 
     def get_queryset(self) -> QuerySet["Occurrence"]:
         project = self.get_active_project()
@@ -1653,9 +1680,12 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         # The occurrence being compared against stays in its own list even if the defaults hide it.
         qs = qs.apply_default_filters(project, self.request, keep_pk=seed_id)  # type: ignore
         if self.action == "list":
+            # Sorting needs a figure for every row; otherwise paginate_queryset computes it for the page.
             qs = qs.annotate(
-                path_length=PerOccurrenceSQL(LIVE_PATH_LENGTH_SQL, (), output_field=models.FloatField()),
-                label_agreement=PerOccurrenceSQL(LIVE_LABEL_AGREEMENT_SQL, (), output_field=models.FloatField()),
+                **{
+                    name: PerOccurrenceSQL(LIVE_FIGURES_SQL[name], (), output_field=models.FloatField())
+                    for name in self._sorted_live_figures()
+                }
             )
         else:
             qs = qs.with_detail_prefetches()  # type: ignore

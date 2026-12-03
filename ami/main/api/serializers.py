@@ -9,6 +9,7 @@ from rest_framework.fields import SkipField
 from rest_framework.request import Request
 
 from ami.base.fields import DateStringField
+from ami.base.models import project_perms
 from ami.base.permissions import add_m2m_object_permissions
 from ami.base.serializers import DefaultSerializer, MinimalNestedModelSerializer, reverse_with_params
 from ami.base.views import get_active_project
@@ -1575,7 +1576,7 @@ class OccurrenceListSerializer(DefaultSerializer):
         user = request.user
         project = instance.get_project()
         permissions = set()
-        if Project.Permissions.CREATE_IDENTIFICATION in get_perms(user, project):
+        if Project.Permissions.CREATE_IDENTIFICATION in project_perms(user, project):
             # check if the user has identification permissions on this project,
             # then add  update permission to response
             permissions.add("update")

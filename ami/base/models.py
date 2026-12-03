@@ -1,3 +1,6 @@
+import contextlib
+import contextvars
+
 from django.contrib.auth.models import AbstractUser, AnonymousUser
 from django.db import models
 from django.db.models import Q, QuerySet
@@ -5,6 +8,36 @@ from guardian.shortcuts import get_perms
 
 import ami.tasks
 from ami.users.models import User
+
+# A response can hold thousands of nested objects that each ask for the same user's permissions on
+# the same project. Inside ``reuse_project_perms()`` the answer is looked up once per (user, project).
+# The cache lives for one serialization pass only, so a permission granted earlier in the request
+# is already visible.
+_project_perms_cache: contextvars.ContextVar[dict | None] = contextvars.ContextVar("project_perms", default=None)
+
+
+def project_perms(user, project) -> list[str]:
+    """``guardian.get_perms(user, project)``, reused within ``reuse_project_perms()``."""
+    cache = _project_perms_cache.get()
+    if cache is None:
+        return get_perms(user, project)
+    key = (user.pk, user.is_anonymous, project.pk)
+    if key not in cache:
+        cache[key] = get_perms(user, project)
+    return cache[key]
+
+
+@contextlib.contextmanager
+def reuse_project_perms():
+    """Reuse ``project_perms`` answers until the outermost block exits."""
+    if _project_perms_cache.get() is not None:
+        yield
+        return
+    token = _project_perms_cache.set({})
+    try:
+        yield
+    finally:
+        _project_perms_cache.reset(token)
 
 
 def has_one_to_many_project_relation(model: type[models.Model]) -> bool:
@@ -176,7 +209,7 @@ class BaseModel(models.Model):
             return []
 
         model_name = self._meta.model_name
-        all_perms = get_perms(user, project)
+        all_perms = project_perms(user, project)
         object_perms = [perm for perm in all_perms if perm.endswith(f"_{model_name}")]
         return object_perms
 
