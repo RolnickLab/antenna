@@ -3052,6 +3052,18 @@ class Classification(BaseModel):
                 name="cls_algorithm_result_idx",
                 condition=models.Q(algorithm_result__isnull=False),
             ),
+            # Finds each detection's best classification (terminal first, then highest score, then
+            # newest) with an index-only scan. The occurrence list's live label agreement and the
+            # tracking task use this order.
+            models.Index(
+                models.F("detection"),
+                models.F("terminal").desc(),
+                models.F("score").desc(nulls_last=True),
+                models.F("created_at").desc(),
+                models.F("id").desc(),
+                include=["taxon"],
+                name="cls_best_label_idx",
+            ),
         ]
 
     def __str__(self) -> str:
