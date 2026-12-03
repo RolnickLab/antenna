@@ -414,6 +414,8 @@ export enum STRING {
   YOU,
   COPIED,
   COPY_LINK,
+  COPY_LINK_FAILED,
+  LINK_DETECTION_MISSING,
   ENTITY_TYPE_OCCURRENCE,
   FIELD_LABEL_DETECTION_ID,
   FIELD_LABEL_OCCURRENCE_NUMBER,
@@ -937,6 +939,9 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.YOU]: 'You',
   [STRING.COPIED]: 'Copied',
   [STRING.COPY_LINK]: 'Copy link',
+  [STRING.COPY_LINK_FAILED]: 'Could not copy the link',
+  [STRING.LINK_DETECTION_MISSING]:
+    'Detection {{id}} from the link is not shown on this capture',
   [STRING.ENTITY_TYPE_OCCURRENCE]: 'occurrence',
   [STRING.FIELD_LABEL_DETECTION_ID]: 'Detection ID',
   [STRING.FIELD_LABEL_OCCURRENCE_NUMBER]: 'Occurrence ID',

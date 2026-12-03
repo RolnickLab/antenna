@@ -192,7 +192,11 @@ export const OccurrenceToolbar = ({
             {/* A detection keeps its id when its occurrence changes, so this link
                 still finds the box. */}
             <CopyLinkButton
-              value={buildDetectionLink(window.location.href, detectionId)}
+              value={buildDetectionLink(
+                window.location.href,
+                detectionId,
+                occurrence.id
+              )}
             />
           </IdRow>
         ) : null}

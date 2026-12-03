@@ -1,40 +1,34 @@
-import { useCallback } from 'react'
 import { useSearchParams } from 'react-router-dom'
 
-const SEARCH_PARAM_KEY = 'detection'
+const DETECTION_PARAM = 'detection'
+const OCCURRENCE_PARAM = 'occurrence'
 
 /**
  * A link to the page you are on, pointed at one detection.
  *
  * A detection's id never changes, while the occurrence it belongs to can (for example
  * after reprocessing). A link built on the detection therefore still opens the right box.
- * The link keeps the current URL, so the capture travels with it.
+ * The link keeps the current URL, so the capture travels with it. It selects only the
+ * detection's own occurrence, not every occurrence the sender has selected.
  */
-export const buildDetectionLink = (href: string, detectionId: string) => {
+export const buildDetectionLink = (
+  href: string,
+  detectionId: string,
+  occurrenceId?: string
+) => {
   const url = new URL(href)
-  url.searchParams.set(SEARCH_PARAM_KEY, detectionId)
+  url.searchParams.delete(OCCURRENCE_PARAM)
+  if (occurrenceId) {
+    url.searchParams.set(OCCURRENCE_PARAM, occurrenceId)
+  }
+  url.searchParams.set(DETECTION_PARAM, detectionId)
 
   return url.toString()
 }
 
-/** The detection named in the URL, and a setter that keeps the rest of the URL. */
+/** The detection a link points at, if the URL names one. */
 export const useActiveDetection = () => {
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams] = useSearchParams()
 
-  const activeDetectionId = searchParams.get(SEARCH_PARAM_KEY) ?? undefined
-
-  const setActiveDetectionId = useCallback(
-    (detectionId?: string) => {
-      if (detectionId) {
-        searchParams.set(SEARCH_PARAM_KEY, detectionId)
-      } else {
-        searchParams.delete(SEARCH_PARAM_KEY)
-      }
-
-      setSearchParams(searchParams, { replace: true })
-    },
-    [searchParams, setSearchParams]
-  )
-
-  return { activeDetectionId, setActiveDetectionId }
+  return { activeDetectionId: searchParams.get(DETECTION_PARAM) ?? undefined }
 }

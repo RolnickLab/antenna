@@ -1,12 +1,18 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { CaptureDetection } from 'data-services/models/capture'
-import { MemoryRouter } from 'react-router-dom'
-import { CaptureDetections } from './capture'
+import { createRef } from 'react'
+import { MemoryRouter, useLocation } from 'react-router-dom'
+import { ReactZoomPanPinchRef } from 'react-zoom-pan-pinch'
+import { Capture, CaptureDetections } from './capture'
 
 // The detail dialog pulls in the whole occurrence page, which these tests never open.
 // The real module reads Vite's import.meta, which Jest cannot compile.
 jest.mock('utils/constants', () => ({
   SCORE_THRESHOLDS: { ALERT: 0.6, WARNING: 0.8 },
+}))
+// A path is only fetched after "Show path", which these tests never press.
+jest.mock('data-services/hooks/occurrences/useOccurrencePath', () => ({
+  useOccurrencePath: () => ({ isFetching: false, isLoading: false }),
 }))
 jest.mock('pages/occurrence-details/occurrence-details', () => ({
   OccurrenceDetails: () => null,
@@ -108,5 +114,66 @@ describe('detection panels on a capture', () => {
 
     expect(screen.getAllByText('Loose detection').length).toBeGreaterThan(0)
     expect(screen.getAllByText('0.80').length).toBeGreaterThan(0)
+  })
+})
+
+describe('a link to one detection', () => {
+  let search = ''
+  const LocationProbe = () => {
+    search = useLocation().search
+    return null
+  }
+
+  const renderCapture = (
+    detections: CaptureDetection[],
+    initialEntry: string,
+    detectionsCaptureId = '5'
+  ) =>
+    render(
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <Capture
+          captureId="5"
+          defaultFilters={false}
+          detections={detections}
+          detectionsCaptureId={detectionsCaptureId}
+          height={100}
+          showDetections
+          transformRef={createRef<ReactZoomPanPinchRef>()}
+          width={100}
+        />
+        <LocationProbe />
+      </MemoryRouter>
+    )
+
+  test('selects the occurrence that holds the detection, once', () => {
+    renderCapture(
+      [detection('1', { occurrenceId: '11' })],
+      '/sessions/1?capture=5&detection=1'
+    )
+
+    expect(new URLSearchParams(search).getAll('occurrence')).toEqual(['11'])
+
+    // Deselecting must stick while the link is still in the address bar.
+    fireEvent.click(box(/Species 1/))
+    expect(new URLSearchParams(search).getAll('occurrence')).toEqual([])
+  })
+
+  test('says so when the detection is not on the capture it opened', () => {
+    renderCapture(
+      [detection('1', { occurrenceId: '11' })],
+      '/sessions/1?capture=5&detection=999'
+    )
+
+    expect(
+      screen.getByText(
+        'Detection 999 from the link is not shown on this capture'
+      )
+    ).toBeInTheDocument()
+  })
+
+  test('waits for the capture to load before saying the detection is missing', () => {
+    renderCapture([], '/sessions/1?capture=5&detection=999', '4')
+
+    expect(screen.queryByText(/from the link/)).not.toBeInTheDocument()
   })
 })

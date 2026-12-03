@@ -21,12 +21,22 @@ describe('buildDetectionLink', () => {
     expect(buildDetectionLink(BASE, '901')).toContain('detection=901')
   })
 
-  it('leaves the rest of the link alone', () => {
-    // The occurrence stays on the link: it says which occurrence held the detection when the
-    // link was made, which is worth keeping even though the detection is what resolves it.
-    const link = buildDetectionLink(`${BASE}?capture=55&occurrence=77`, '901')
+  it("selects only the detection's own occurrence, not the sender's selection", () => {
+    const link = buildDetectionLink(
+      `${BASE}?capture=55&occurrence=77&occurrence=88`,
+      '901',
+      '88'
+    )
+    const params = new URL(link).searchParams
 
-    expect(link).toContain('occurrence=77')
+    expect(params.getAll('occurrence')).toEqual(['88'])
+    expect(params.get('capture')).toBe('55')
     expect(link).toContain(`${BASE}`)
+  })
+
+  it('drops the selection when the detection has no occurrence', () => {
+    const link = buildDetectionLink(`${BASE}?occurrence=77`, '901')
+
+    expect(new URL(link).searchParams.has('occurrence')).toBe(false)
   })
 })

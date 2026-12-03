@@ -26,32 +26,23 @@ describe('useUserPreferences', () => {
 
   test('path crops are off until the viewer turns them on, and stay on', () => {
     const first = renderHook(() => useUserPreferences(), { wrapper })
-    expect(first.result.current.userPreferences.showDetectionCrops).toBe(false)
+    expect(first.result.current.userPreferences.showPathCrops).toBe(false)
 
     act(() =>
       first.result.current.setUserPreferences({
         ...first.result.current.userPreferences,
-        showDetectionCrops: true,
+        showPathCrops: true,
       })
     )
 
     const second = renderHook(() => useUserPreferences(), { wrapper })
-    expect(second.result.current.userPreferences.showDetectionCrops).toBe(true)
-  })
-
-  test('a browser that turned crops on under the old preference name starts without them', () => {
-    localStorage.setItem(
-      USER_PREFERENCES_STORAGE_KEY,
-      JSON.stringify({ showPathCrops: true })
-    )
-    const { result } = renderHook(() => useUserPreferences(), { wrapper })
-    expect(result.current.userPreferences.showDetectionCrops).toBe(false)
+    expect(second.result.current.userPreferences.showPathCrops).toBe(true)
   })
 
   test('storage that throws falls back to defaults and still applies changes', () => {
     localStorage.setItem(
       USER_PREFERENCES_STORAGE_KEY,
-      JSON.stringify({ showDetectionCrops: true })
+      JSON.stringify({ showPathCrops: true })
     )
     jest
       .spyOn(Object.getPrototypeOf(window.localStorage), 'getItem')
@@ -65,14 +56,14 @@ describe('useUserPreferences', () => {
       })
 
     const { result } = renderHook(() => useUserPreferences(), { wrapper })
-    expect(result.current.userPreferences.showDetectionCrops).toBe(false)
+    expect(result.current.userPreferences.showPathCrops).toBe(false)
 
     act(() =>
       result.current.setUserPreferences({
         ...result.current.userPreferences,
-        showDetectionCrops: true,
+        showPathCrops: true,
       })
     )
-    expect(result.current.userPreferences.showDetectionCrops).toBe(true)
+    expect(result.current.userPreferences.showPathCrops).toBe(true)
   })
 })

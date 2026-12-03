@@ -96,15 +96,12 @@ const Content = ({ session }: { session: SessionDetails }) => {
   const { userPreferences, setUserPreferences } = useUserPreferences()
   const settings: ViewSettingsValues = {
     ...viewSettings,
-    showPathCrops: !!userPreferences.showDetectionCrops,
+    showPathCrops: !!userPreferences.showPathCrops,
   }
   const setSettings = ({ showPathCrops, ...rest }: ViewSettingsValues) => {
     setViewSettings(rest)
     if (showPathCrops !== settings.showPathCrops) {
-      setUserPreferences({
-        ...userPreferences,
-        showDetectionCrops: showPathCrops,
-      })
+      setUserPreferences({ ...userPreferences, showPathCrops })
     }
   }
 
@@ -187,6 +184,7 @@ const Content = ({ session }: { session: SessionDetails }) => {
               captureId={activeCaptureId}
               defaultFilters={settings.defaultFilters}
               detections={activeCapture?.detections ?? []}
+              detectionsCaptureId={activeCapture?.id}
               height={activeCapture?.height ?? session.firstCapture.height}
               showDetections={settings.showDetections}
               showPathCrops={settings.showPathCrops}
