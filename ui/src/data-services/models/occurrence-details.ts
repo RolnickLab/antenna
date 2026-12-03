@@ -36,14 +36,11 @@ export interface MachinePrediction extends Identification {
 }
 
 export class OccurrenceDetails extends Occurrence {
-  private readonly _detections: string[] = []
   private readonly _humanIdentifications: HumanIdentification[]
   private readonly _machinePredictions: MachinePrediction[]
 
   public constructor(occurrence: ServerOccurrenceDetails) {
     super(occurrence)
-
-    this._detections = this._occurrence.detections.map((d: any) => `${d.id}`)
 
     const sortByDate = (i1: any, i2: any) => {
       const date1 = new Date(i1.created_at)
@@ -106,10 +103,6 @@ export class OccurrenceDetails extends Occurrence {
     return this._occurrence.details
   }
 
-  get detections(): string[] {
-    return this._detections
-  }
-
   get humanIdentifications(): HumanIdentification[] {
     return this._humanIdentifications
   }
@@ -121,37 +114,35 @@ export class OccurrenceDetails extends Occurrence {
   get rawData(): string {
     return JSON.stringify(this._occurrence, null, 4)
   }
+}
 
-  getDetectionInfo(id: string) {
-    const detection = this._occurrence.detections.find(
-      (d: any) => `${d.id}` === id
-    )
+/**
+ * One detection of an occurrence as its detail page shows it. The detail response does not list
+ * the detections; they are paged from the detections endpoint, filtered to the occurrence.
+ */
+export const convertDetectionInfo = (detection: any) => {
+  const classification = detection?.classifications?.[0]
+  let label = 'No classification'
 
-    const classification = detection?.classifications?.[0]
-    let label = 'No classification'
+  if (classification) {
+    label = `${classification.taxon.name} (${classification.score.toFixed(2)})`
+  }
 
-    if (classification) {
-      label = `${classification.taxon.name} (${classification.score.toFixed(
-        2
-      )})`
-    }
-
-    return {
-      id,
-      captureId:
-        detection.capture?.id !== undefined
-          ? `${detection.capture.id}`
-          : undefined,
-      image: {
-        src: detection.url,
-        width: detection.width,
-        height: detection.height,
-      },
-      label: label,
-      timeLabel: getFormatedTimeString({
-        date: new Date(detection.timestamp),
-        options: { second: true },
-      }),
-    }
+  return {
+    id: `${detection.id}`,
+    captureId:
+      detection.capture?.id !== undefined
+        ? `${detection.capture.id}`
+        : undefined,
+    image: {
+      src: detection.url,
+      width: detection.width,
+      height: detection.height,
+    },
+    label: label,
+    timeLabel: getFormatedTimeString({
+      date: new Date(detection.timestamp),
+      options: { second: true },
+    }),
   }
 }

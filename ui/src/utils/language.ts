@@ -412,6 +412,9 @@ export enum STRING {
   NO,
   YES,
   YOU,
+  TRACK_FRAMES_PAGE_EARLIER,
+  TRACK_FRAMES_PAGE_LATER,
+  TRACK_FRAMES_RANGE,
 }
 
 const ENGLISH_STRINGS: { [key in STRING]: string } = {
@@ -881,6 +884,9 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.NO]: 'No',
   [STRING.YES]: 'Yes',
   [STRING.YOU]: 'You',
+  [STRING.TRACK_FRAMES_PAGE_EARLIER]: 'Earlier detections',
+  [STRING.TRACK_FRAMES_PAGE_LATER]: 'Later detections',
+  [STRING.TRACK_FRAMES_RANGE]: 'Detections {{start}}–{{end}} of {{total}}',
 }
 
 // When we have more translations available, this function could return a value based on current language settings.
