@@ -44,21 +44,47 @@ def filter_permissions(permissions, model_name):
     return filtered_permissions
 
 
+class _RequestPermissions:
+    """The permission answers one request has looked up, for one user, valid while nothing changed."""
+
+    def __init__(self, user, generation: int):
+        self.user = user
+        self.generation = generation
+        self.checker = ObjectPermissionChecker(user)
+        self.roles: dict[tuple[type, int], bool] = {}
+
+
+# Bumped whenever a role or an object permission changes in this process (see ami/users/signals.py).
+# A request's cached answers are dropped when the number moves, so a role granted earlier in the same
+# request is visible to every later lookup.
+_permissions_generation = 0
+
+
+def mark_permissions_changed() -> None:
+    """Drop the permission answers that requests in this process have cached so far."""
+    global _permissions_generation
+    _permissions_generation += 1
+
+
+def _request_permissions(request) -> _RequestPermissions:
+    cached: _RequestPermissions | None = getattr(request, "_ami_permissions", None)
+    user = request.user
+    if cached is None or cached.user is not user or cached.generation != _permissions_generation:
+        cached = _RequestPermissions(user, _permissions_generation)
+        request._ami_permissions = cached
+    return cached
+
+
 def get_permission_checker(request) -> ObjectPermissionChecker:
     """
     Return one django-guardian permission checker for the request's user, reused for the whole request.
 
-    The checker remembers each project's permissions after the first lookup, so a list response
-    resolves them once per project instead of once per row. It is stored on the request, so what it
-    remembers cannot outlive the request or reach another user; a role changed later in the same
-    request is not seen by lookups already made. See #1430.
+    The checker remembers each project's permissions after the first lookup, so a response resolves
+    them once per project instead of once per serialized object, nested objects included. It lives on
+    the request, so it cannot reach another request or user, and it is replaced after any role or
+    permission change (`mark_permissions_changed`). See #1430.
     """
-    user = request.user
-    cached: tuple[typing.Any, ObjectPermissionChecker] | None = getattr(request, "_permission_checker", None)
-    if cached is None or cached[0] is not user:
-        cached = (user, ObjectPermissionChecker(user))
-        request._permission_checker = cached
-    return cached[1]
+    return _request_permissions(request).checker
 
 
 def prefetch_project_permissions(request, projects: typing.Iterable) -> None:
@@ -77,18 +103,17 @@ def request_has_role(request, role, instance: BaseModel) -> bool:
     """
     Return whether the request's user holds `role` on the instance's project, checked once per project.
 
-    `Role.has_role` runs a query on every call; this caches the answer on the request beside the
-    permission checker, so nested rows on the same project share one lookup.
+    `Role.has_role` runs a query on every call; the answer is cached beside the request's permission
+    checker and dropped with it.
     """
     project_pk = instance.get_project_pk()
-    if project_pk is None:
+    if project_pk is None or not request.user.is_authenticated:
         return False
-    cache: dict = getattr(request, "_role_cache", None) or {}
-    request._role_cache = cache
-    key = (request.user.pk, role, project_pk)
-    if key not in cache:
-        cache[key] = role.has_role(request.user, instance.get_project())
-    return cache[key]
+    roles = _request_permissions(request).roles
+    key = (role, project_pk)
+    if key not in roles:
+        roles[key] = role.has_role(request.user, instance.get_project())
+    return roles[key]
 
 
 def add_object_level_permissions(
