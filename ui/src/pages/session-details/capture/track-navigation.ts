@@ -1,8 +1,4 @@
-import {
-  getTrackFrames,
-  PathFrame,
-  TrackFrame,
-} from 'data-services/models/occurrence-path'
+import { PathFrame } from 'data-services/models/occurrence-path'
 
 export type TrackPosition =
   | { kind: 'frame'; index: number }
@@ -11,94 +7,22 @@ export type TrackPosition =
   | { kind: 'after-last' }
 
 export interface TrackNavigation {
-  first?: TrackFrame
-  last?: TrackFrame
-  next?: TrackFrame
+  first?: PathFrame
+  last?: PathFrame
+  next?: PathFrame
   position?: TrackPosition
-  previous?: TrackFrame
+  previous?: PathFrame
   total: number
 }
 
 /**
- * Where a capture sits in a track, and the frames the track buttons step to from it.
- * Previous and next go by time, so they also work from a capture the track skips.
+ * Where a capture sits in an occurrence's path, and the frames the step buttons go to.
+ *
+ * The path is in path order: earliest first, undated frames last. On a capture that holds
+ * a frame, previous and next step along that order. On a capture the path skips, they go
+ * by time to the nearest dated frame on either side.
  */
 export const getTrackNavigation = ({
-  captureDate,
-  captureId,
-  frames,
-}: {
-  captureDate?: Date
-  captureId?: string
-  frames: TrackFrame[]
-}): TrackNavigation => {
-  const ordered = [...frames].sort(
-    (f1, f2) => f1.timestamp.getTime() - f2.timestamp.getTime()
-  )
-  const total = ordered.length
-  const first = ordered[0]
-  const last = ordered[total - 1]
-  const index = captureId
-    ? ordered.findIndex((frame) => frame.captureId === captureId)
-    : -1
-
-  if (index >= 0) {
-    return {
-      first,
-      last,
-      next: ordered[index + 1],
-      position: { kind: 'frame', index: index + 1 },
-      previous: ordered[index - 1],
-      total,
-    }
-  }
-
-  if (!captureDate || !total) {
-    return { first, last, total }
-  }
-
-  const time = captureDate.getTime()
-  const before = ordered.filter(
-    (frame) => frame.timestamp.getTime() < time
-  ).length
-  let position: TrackPosition = { kind: 'between', before }
-
-  if (before === 0) {
-    position = { kind: 'before-first' }
-  } else if (before === total) {
-    position = { kind: 'after-last' }
-  }
-
-  return {
-    first,
-    last,
-    next: ordered.find((frame) => frame.timestamp.getTime() > time),
-    position,
-    previous: before > 0 ? ordered[before - 1] : undefined,
-    total,
-  }
-}
-
-/** The path frame closest in time to a capture, so the operator can jump back onto the track. */
-export const getNearestPathFrame = (frames: PathFrame[], date?: Date) => {
-  const dated = frames.filter(
-    (frame): frame is PathFrame & { timestamp: Date } => !!frame.timestamp
-  )
-
-  if (!date || !dated.length) {
-    return frames[0]
-  }
-
-  const distance = (frame: { timestamp: Date }) =>
-    Math.abs(frame.timestamp.getTime() - date.getTime())
-
-  return dated.reduce((nearest, frame) =>
-    distance(frame) < distance(nearest) ? frame : nearest
-  )
-}
-
-/** The track navigation for a capture, read from an occurrence's path. */
-export const getTrackFrameNavigation = ({
   captureDate,
   captureId,
   path,
@@ -106,5 +30,49 @@ export const getTrackFrameNavigation = ({
   captureDate?: Date
   captureId?: string
   path: PathFrame[]
-}) =>
-  getTrackNavigation({ captureDate, captureId, frames: getTrackFrames(path) })
+}): TrackNavigation => {
+  const total = path.length
+  const first = path[0]
+  const last = path[total - 1]
+  const index = captureId
+    ? path.findIndex((frame) => frame.captureId === captureId)
+    : -1
+
+  if (index >= 0) {
+    return {
+      first,
+      last,
+      next: path[index + 1],
+      position: { kind: 'frame', index: index + 1 },
+      previous: path[index - 1],
+      total,
+    }
+  }
+
+  const dated = path.filter(
+    (frame): frame is PathFrame & { timestamp: Date } => !!frame.timestamp
+  )
+
+  if (!captureDate || !dated.length) {
+    return { first, last, total }
+  }
+
+  const time = captureDate.getTime()
+  const before = dated.filter((frame) => frame.timestamp.getTime() < time)
+  let position: TrackPosition = { kind: 'between', before: before.length }
+
+  if (before.length === 0) {
+    position = { kind: 'before-first' }
+  } else if (before.length === dated.length) {
+    position = { kind: 'after-last' }
+  }
+
+  return {
+    first,
+    last,
+    next: dated.find((frame) => frame.timestamp.getTime() > time),
+    position,
+    previous: before[before.length - 1],
+    total,
+  }
+}

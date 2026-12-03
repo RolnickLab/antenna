@@ -107,6 +107,8 @@ const RestBadge = ({ rest, summary }: { rest: Rest; summary: string }) => {
             onBlur={() => setOpen(false)}
             onClick={() => setOpen((current) => !current)}
             onFocus={() => setOpen(true)}
+            // The tooltip's open state is owned here, so Escape has to close it here too.
+            onKeyDown={(event) => event.key === 'Escape' && setOpen(false)}
             onMouseEnter={() => setOpen(true)}
             onMouseLeave={() => setOpen(false)}
             style={{
@@ -197,8 +199,9 @@ export const CaptureGhostTrail = ({
       return
     }
     const measure = () => {
-      const { height, width } = element.getBoundingClientRect()
-      setSize({ height, width })
+      // Layout size, not the on-screen size: the layer sits inside the zoom transform,
+      // and the label estimates are in unzoomed pixels too.
+      setSize({ height: element.clientHeight, width: element.clientWidth })
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -256,6 +259,9 @@ export const CaptureGhostTrail = ({
                     onBlur={() => leave(ghost.id)}
                     onClick={() => onSelectFrame(frame.captureId)}
                     onFocus={() => setHovered(ghost.id)}
+                    onKeyDown={(event) =>
+                      event.key === 'Escape' && leave(ghost.id)
+                    }
                     onMouseEnter={() => setHovered(ghost.id)}
                     onMouseLeave={() => leave(ghost.id)}
                     style={{
