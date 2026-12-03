@@ -13,7 +13,7 @@ class Migration(migrations.Migration):
     atomic = False
 
     dependencies = [
-        ("main", "0101_detection_next_detection_constraints"),
+        ("main", "0100_remove_blogpost"),
     ]
 
     operations = [

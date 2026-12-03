@@ -8,12 +8,12 @@ class Migration(migrations.Migration):
     Django would add this column together with a unique constraint and a foreign key in one
     statement, which takes a lock on the large detection table that blocks reads while the
     unique index is built. Here the column is added on its own: a nullable column without a
-    default is a catalogue change that does not scan the table. Migration 0101 adds the unique
+    default is a catalogue change that does not scan the table. Migration 0103 adds the unique
     constraint and the foreign key afterwards without blocking readers or writers.
     """
 
     dependencies = [
-        ("main", "0099_classification_algorithm_result_index"),
+        ("main", "0101_classification_best_label_index"),
     ]
 
     operations = [

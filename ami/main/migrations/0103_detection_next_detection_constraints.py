@@ -18,7 +18,7 @@ class Migration(migrations.Migration):
     atomic = False
 
     dependencies = [
-        ("main", "0100_detection_next_detection"),
+        ("main", "0102_detection_next_detection"),
     ]
 
     operations = [
