@@ -1,5 +1,3 @@
-import { getFormatedTimeString } from 'utils/date/getFormatedTimeString/getFormatedTimeString'
-
 /**
  * One detection as the occurrence detail serves it. Only the fields a path reads are
  * listed; the detail also nests each detection's classifications.
@@ -16,25 +14,13 @@ export interface ServerOccurrenceDetection {
   url: string | null
 }
 
-/** One frame of a track, as the track navigation reads it. */
-export interface TrackFrame {
-  bbox: number[]
-  /** Stored dimensions of this frame's own capture, which its bbox is measured in. */
-  captureHeight?: number
-  captureId?: string
-  captureWidth?: number
-  cropUrl?: string
-  id: string
-  timestamp: Date
-  timeLabel: string
-}
-
 /**
  * One frame of an occurrence's path. The capture's dimensions travel with the box
  * because the box is measured in that capture's pixel space, which need not match
  * the capture being drawn on.
  */
 export interface PathFrame {
+  /** Empty when the detection has no box; the geometry helpers skip such frames. */
   bbox: number[]
   captureHeight: number | null
   captureId: string
@@ -64,25 +50,3 @@ export const convertPath = (
       timestamp: detection.timestamp ? new Date(detection.timestamp) : null,
     }))
     .sort((f1, f2) => sortTime(f1) - sortTime(f2))
-
-/** A path as the track navigation reads it: newest first, undated frames at the epoch. */
-export const getTrackFrames = (path: PathFrame[]): TrackFrame[] =>
-  path
-    .map((frame) => {
-      const timestamp = frame.timestamp ?? new Date(0)
-
-      return {
-        bbox: frame.bbox,
-        captureHeight: frame.captureHeight ?? undefined,
-        captureId: frame.captureId,
-        captureWidth: frame.captureWidth ?? undefined,
-        cropUrl: frame.cropUrl,
-        id: frame.detectionId,
-        timestamp,
-        timeLabel: getFormatedTimeString({
-          date: timestamp,
-          options: { second: true },
-        }),
-      }
-    })
-    .sort((f1, f2) => f2.timestamp.getTime() - f1.timestamp.getTime())

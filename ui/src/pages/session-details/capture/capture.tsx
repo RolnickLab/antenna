@@ -1,4 +1,5 @@
 import classNames from 'classnames'
+import { DeterminationScore } from 'components/determination-score'
 import { useOccurrenceDetails } from 'data-services/hooks/occurrences/useOccurrenceDetails'
 import { useOccurrencePath } from 'data-services/hooks/occurrences/useOccurrencePath'
 import { CaptureDetection } from 'data-services/models/capture'
@@ -27,7 +28,7 @@ import { buildTrail } from './ghost-trail'
 import { OccurrenceToolbar } from './occurrence-toolbar'
 import { PANEL_LAYER } from './panel-layer'
 import { SessionPathStatus } from './session-path-status'
-import { getTrackFrameNavigation } from './track-navigation'
+import { getTrackNavigation } from './track-navigation'
 import { useCaptureTiers } from './useCaptureTiers'
 
 const FALLBACK_RATIO = 16 / 9
@@ -86,7 +87,7 @@ export const Capture = ({
   const frameNavigation = useMemo(
     () =>
       path?.length
-        ? getTrackFrameNavigation({ captureDate, captureId, path })
+        ? getTrackNavigation({ captureDate, captureId, path })
         : undefined,
     [path, captureDate, captureId]
   )
@@ -356,7 +357,7 @@ const getBoxLabel = (detection: CaptureDetection) =>
       )
     : translate(STRING.TRACK_FRAME_DETECTION, { id: detection.id })
 
-const CaptureDetections = ({
+export const CaptureDetections = ({
   boxStyles,
   defaultFilters,
   detections,
@@ -427,6 +428,19 @@ const CaptureDetections = ({
       ...ids.filter((id) => id !== occurrenceId),
       ...(dismissed ? [occurrenceId] : []),
     ])
+
+  /**
+   * Put a panel away. A selected occurrence stays selected with its panel hidden; a
+   * panel borrowed by a hover closes until the pointer comes back.
+   */
+  const closePanel = (detection: CaptureDetection, isActive: boolean) => {
+    if (isActive) {
+      setDismissed(detection.occurrenceId as string, true)
+    } else {
+      window.clearTimeout(hoverTimeout.current)
+      setHoveredBox(undefined)
+    }
+  }
 
   const toggleActiveState = (occurrenceId: string) => {
     const isActive = activeOccurrences.includes(occurrenceId)
@@ -516,9 +530,16 @@ const CaptureDetections = ({
                       hideWhenDetached
                       side="bottom"
                     >
-                      <span className="body-base font-medium">
-                        {detection.label}
-                      </span>
+                      <div className="flex flex-col items-start gap-1">
+                        <span className="body-base font-medium">
+                          {detection.label}
+                        </span>
+                        <DeterminationScore
+                          score={detection.score}
+                          scoreLabel={detection.scoreLabel}
+                          verified={detection.score === 1}
+                        />
+                      </div>
                     </Tooltip.Content>
                   </Tooltip.Portal>
                 </Tooltip.Root>
@@ -541,13 +562,14 @@ const CaptureDetections = ({
                   )}
                   collisionPadding={8}
                   hideWhenDetached
-                  onEscapeKeyDown={() => {
-                    if (isActive) {
-                      setDismissed(detection.occurrenceId as string, true)
-                    } else {
-                      setHoveredBox(undefined)
+                  // A hover panel never took focus, so closing it must not move focus
+                  // to its box either: keystrokes would leave the field the user is in.
+                  onCloseAutoFocus={(event) => {
+                    if (!isActive) {
+                      event.preventDefault()
                     }
                   }}
+                  onEscapeKeyDown={() => closePanel(detection, isActive)}
                   onMouseEnter={() => hoverBox(detection.id)}
                   onMouseLeave={() => unhoverBox(detection.id)}
                   // The panel follows a selection or a hover rather than a deliberate
@@ -564,9 +586,7 @@ const CaptureDetections = ({
                       score: detection.score,
                       scoreLabel: detection.scoreLabel,
                     }}
-                    onDismiss={() =>
-                      setDismissed(detection.occurrenceId as string, true)
-                    }
+                    onDismiss={() => closePanel(detection, isActive)}
                     onHidePath={onHidePath}
                     onOpenOccurrence={() =>
                       setActiveOccurrence(detection.occurrenceId)

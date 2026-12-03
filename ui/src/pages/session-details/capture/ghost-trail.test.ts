@@ -16,6 +16,16 @@ const byId = (frames: PathFrame[], captureId: string) =>
   buildTrail(frames, captureId)
 
 describe('buildTrail', () => {
+  it('skips a frame without a box, so the path line has no NaN point', () => {
+    const frames = path(5)
+    frames[1] = { ...frames[1], bbox: [] }
+    const { ghosts, points } = byId(frames, 'c2')
+
+    expect(points).not.toContain('NaN')
+    expect(points.split(' ')).toHaveLength(4)
+    expect(ghosts.map((ghost) => ghost.id)).not.toContain('d1')
+  })
+
   it('never draws a path frame solid, so only the capture on screen looks live', () => {
     const { ghosts } = byId(path(20), 'c10')
 
