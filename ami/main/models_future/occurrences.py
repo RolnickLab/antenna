@@ -73,24 +73,33 @@ def lca_rank_between(a: TaxonTuple, b: TaxonTuple) -> TaxonRank | None:
     return deepest
 
 
+# Large per-row arrays that no nested occurrence response shows. Long tracks hold thousands
+# of classifications, so loading these costs seconds.
+_UNSERIALIZED_CLASSIFICATION_FIELDS = ("logits", "scores")
+
+
 def _detections_prefetch(*, ordering: tuple[str, ...], with_source_image: bool) -> Prefetch:
     # We need to do a function level import here to avoid a circular import,
     # since ami.main.models imports this module.
     from ami.main.models import Classification, Detection
 
-    qs = Detection.objects.prefetch_related(
-        Prefetch(
-            "classifications",
-            # applied_to__algorithm: post-processed classifications (class masking,
-            # rank rollup) serialize their provenance parent; pull it here so the
-            # nested applied_to render doesn't issue a query per classification.
-            # The per-class arrays hold one float per class the model knows and are never
-            # rendered in nested views; loading them made a long track take minutes.
-            queryset=Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm").defer(
-                "logits", "scores", "applied_to__logits", "applied_to__scores"
-            ),
+    # Each detection's similarity vector is not shown in occurrence responses either.
+    qs = (
+        Detection.objects.prefetch_related(
+            Prefetch(
+                "classifications",
+                # applied_to__algorithm: post-processed classifications (class masking,
+                # rank rollup) serialize their provenance parent; pull it here so the
+                # nested applied_to render doesn't issue a query per classification.
+                queryset=Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm").defer(
+                    *_UNSERIALIZED_CLASSIFICATION_FIELDS,
+                    *(f"applied_to__{field}" for field in _UNSERIALIZED_CLASSIFICATION_FIELDS),
+                ),
+            )
         )
-    ).order_by(*ordering)
+        .defer("similarity_vector")
+        .order_by(*ordering)
+    )
     if with_source_image:
         qs = qs.select_related("source_image")
     return Prefetch("detections", queryset=qs)
