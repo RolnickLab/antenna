@@ -37,7 +37,13 @@ from ami.main.api.occurrence_history.timeline import occurrence_timeline
 from ami.main.api.schemas import limit_doc_param, project_id_doc_param
 from ami.main.api.serializers import TagSerializer
 from ami.main.models_future.identifications import create_identifications_batch, resolve_occurrences
-from ami.main.models_future.occurrences import model_agreement_for_project, top_identifiers_for_project
+from ami.main.models_future.occurrences import (
+    DETECTION_TRACK_ORDER,
+    model_agreement_for_project,
+    occurrence_track,
+    prefetch_frame_classifications,
+    top_identifiers_for_project,
+)
 from ami.ml.models.algorithm import Algorithm
 from ami.ml.serializers import AlgorithmSerializer
 from ami.utils.fields import url_boolean_param
@@ -78,6 +84,7 @@ from .serializers import (
     DeploymentListSerializer,
     DeploymentSerializer,
     DetectionListSerializer,
+    DetectionNestedSerializer,
     DetectionSerializer,
     DeviceReferenceSerializer,
     DeviceSerializer,
@@ -87,6 +94,7 @@ from .serializers import (
     ExampleOccurrenceSerializer,
     IdentificationSerializer,
     ModelAgreementSerializer,
+    OccurrenceDetailSerializer,
     OccurrenceListSerializer,
     OccurrenceSerializer,
     PageListSerializer,
@@ -1178,10 +1186,11 @@ class DetectionFilterSet(FilterSet):
     """Declared so the browsable API form does not enumerate the source image table."""
 
     source_image = RelatedIdFilter()
+    occurrence = RelatedIdFilter()
 
     class Meta:
         model = Detection
-        fields = ["source_image", "detection_algorithm", "source_image__project"]
+        fields = ["source_image", "detection_algorithm", "source_image__project", "occurrence"]
 
 
 class DetectionViewSet(DefaultViewSet, ProjectMixin):
@@ -1193,12 +1202,23 @@ class DetectionViewSet(DefaultViewSet, ProjectMixin):
     queryset = Detection.objects.valid().select_related("source_image", "detection_algorithm")
     serializer_class = DetectionSerializer
     filterset_class = DetectionFilterSet
-    ordering_fields = ["created_at", "updated_at", "detection_score", "timestamp"]
+    ordering_fields = ["created_at", "updated_at", "detection_score", "timestamp", "id"]
+
+    def _occurrence_frames(self) -> bool:
+        """A list filtered to one occurrence serves that occurrence's detections, one page at a time.
+
+        Each detection comes with its capture and classifications, as the occurrence detail can
+        nest them, in track order (capture time, then id) unless ``ordering`` says otherwise.
+        ``/occurrences/<id>/track/`` lists the same detections in the same order, to find a page.
+        """
+        return self.action == "list" and bool(self.request.query_params.get("occurrence"))
 
     def get_serializer_class(self):
         """
         Return different serializers for list and detail views.
         """
+        if self._occurrence_frames():
+            return DetectionNestedSerializer
         if self.action == "list":
             return DetectionListSerializer
         else:
@@ -1211,6 +1231,10 @@ class DetectionViewSet(DefaultViewSet, ProjectMixin):
         project = self.get_active_project()
         if project:
             qs = qs.filter(source_image__project=project)
+        if self._occurrence_frames():
+            qs = qs.prefetch_related(prefetch_frame_classifications()).defer("similarity_vector")
+            if not self.request.query_params.get("ordering"):
+                qs = qs.order_by(*DETECTION_TRACK_ORDER)
         return qs
 
     @extend_schema(parameters=[project_id_doc_param])
@@ -1512,12 +1536,17 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         """
         if self.action == "list":
             return OccurrenceListSerializer
-        else:
-            return OccurrenceSerializer
+        if self.action == "retrieve" and not self._with_detections():
+            return OccurrenceDetailSerializer
+        return OccurrenceSerializer
 
-    # Actions that read one occurrence's history. They build their own queries and never
+    def _with_detections(self) -> bool:
+        """``?with_detections=true`` asks the detail view for every detection, nested in the response."""
+        return url_boolean_param(self.request, "with_detections")
+
+    # Actions that read one occurrence's history or track. They build their own queries and never
     # serialize the occurrence, and the default filters, which shape lists, do not hide it.
-    HISTORY_ACTIONS = ("history",)
+    HISTORY_ACTIONS = ("history", "track")
 
     def get_queryset(self) -> QuerySet["Occurrence"]:
         project = self.get_active_project()
@@ -1536,7 +1565,7 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         qs = qs.apply_default_filters(project, self.request)  # type: ignore
         if self.action == "list":
             qs = qs.with_list_prefetches()  # type: ignore
-        else:
+        elif self.get_serializer_class() is OccurrenceSerializer:
             qs = qs.with_detail_prefetches()  # type: ignore
 
         return qs
@@ -1573,6 +1602,19 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
     )
     def list(self, request, *args, **kwargs):
         return super().list(request, *args, **kwargs)
+
+    @extend_schema(parameters=[project_id_doc_param], filters=False)
+    @action(detail=True, methods=["get"], name="track", pagination_class=None, filter_backends=[])
+    def track(self, request: Request, pk=None) -> Response:
+        """Every detection of this occurrence in capture order, with only its position and capture.
+
+        Each item has ``id``, ``timestamp``, ``bbox``, ``url`` and ``capture`` (``id``, ``width``,
+        ``height``). It draws the occurrence's path, and gives a detection's index in the pages of
+        ``/detections/?occurrence=<id>``, which use the same order. Like the history, it is
+        available for an occurrence that the project's default filters hide.
+        """
+        occurrence = self.get_object()
+        return Response(occurrence_track(occurrence.pk))
 
     @extend_schema(
         operation_id="occurrences_history_retrieve",

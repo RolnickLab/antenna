@@ -8,10 +8,11 @@ import collections
 import datetime
 import functools
 import logging
+import typing
 from typing import TYPE_CHECKING, Final, final
 
 from django.apps import apps
-from django.db import models
+from django.db import connection, models
 from django.db.models import Count, Exists, OuterRef, Prefetch, Q, QuerySet, Subquery
 from rest_framework.request import Request
 
@@ -194,6 +195,115 @@ def detection_image_urls_from_prefetch(occurrence: Occurrence, limit: int | None
     if limit is not None:
         detections = detections[:limit]
     return [get_media_url(det.path) for det in detections]
+
+
+# The occurrence detail leaves its detections out, so a long track opens fast. These helpers
+# answer what the detail still shows, and serve the detections separately, one page at a time
+# or as a lean track. They follow the rules of the prefetch helpers above.
+
+# Large per-row arrays that no nested classification response shows.
+_UNSERIALIZED_CLASSIFICATION_FIELDS = ("logits", "scores")
+
+# The order of an occurrence's detections wherever they are paged or drawn as a path: capture
+# time, then id. Postgres sorts a missing timestamp last.
+DETECTION_TRACK_ORDER = ("timestamp", "pk")
+
+_BEST_PREDICTION_SQL = """
+    SELECT DISTINCT ON (occurrence_id) occurrence_id, id
+    FROM (
+        SELECT d.occurrence_id, c.id, c.terminal, c.score,
+            c.score = MAX(c.score) OVER (PARTITION BY d.occurrence_id, c.algorithm_id) AS top_of_algorithm
+        FROM main_classification c JOIN main_detection d ON d.id = c.detection_id
+        WHERE d.occurrence_id = ANY(%s) AND c.score IS NOT NULL
+    ) ranked
+    WHERE top_of_algorithm
+    ORDER BY occurrence_id, terminal DESC, score DESC, id DESC
+"""
+
+
+def prefetch_frame_classifications() -> Prefetch:
+    """A detection's classifications as nested responses show them, without the per-class arrays.
+
+    applied_to__algorithm: post-processed classifications (class masking, rank rollup) serialize
+    their provenance parent; pull it here so the nested applied_to render doesn't issue a query
+    per classification.
+    """
+    from ami.main.models import Classification
+
+    return Prefetch(
+        "classifications",
+        queryset=Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm").defer(
+            *_UNSERIALIZED_CLASSIFICATION_FIELDS,
+            *(f"applied_to__{field}" for field in _UNSERIALIZED_CLASSIFICATION_FIELDS),
+        ),
+    )
+
+
+def best_predictions(occurrence_ids: typing.Sequence[int]) -> dict[int, Classification]:
+    """Each occurrence's best machine prediction, by occurrence id, in two queries.
+
+    Follows ``best_prediction_from_prefetch``: the top-scoring classification of each algorithm,
+    then terminal first, the highest score and the newest. Occurrences without one are left out.
+    """
+    from ami.main.models import Classification
+
+    if not occurrence_ids:
+        return {}
+    with connection.cursor() as cursor:
+        cursor.execute(_BEST_PREDICTION_SQL, [list(occurrence_ids)])
+        best_ids = dict(cursor.fetchall())
+    classifications = (
+        Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm")
+        .defer(*_UNSERIALIZED_CLASSIFICATION_FIELDS)
+        .in_bulk(best_ids.values())
+    )
+    return {occurrence_id: classifications[pk] for occurrence_id, pk in best_ids.items() if pk in classifications}
+
+
+def detection_image_urls(occurrence_id: int, limit: int | None) -> list[str]:
+    """Crop URLs of the occurrence's newest detections that have one, as the detail prefetch orders them."""
+    from ami.main.models import Detection, get_media_url
+
+    paths = (
+        Detection.objects.filter(occurrence_id=occurrence_id)
+        .exclude(path=None)
+        .order_by("-timestamp", "-pk")
+        .values_list("path", flat=True)
+    )
+    return [get_media_url(path) for path in paths[:limit]]
+
+
+def occurrence_track(occurrence_id: int) -> list[dict]:
+    """Every detection of the occurrence in track order, with only what a path or a page index needs.
+
+    One query and no nested objects, so an occurrence with a thousand detections still answers fast.
+    Each item has ``id``, ``timestamp``, ``bbox``, ``url`` and ``capture`` (``id``, ``width``, ``height``).
+    """
+    from ami.main.models import Detection, get_media_url
+
+    rows = (
+        Detection.objects.filter(occurrence_id=occurrence_id)
+        .order_by(*DETECTION_TRACK_ORDER)
+        .values("id", "timestamp", "bbox", "path", "source_image_id", "source_image__width", "source_image__height")
+    )
+    return [
+        {
+            "id": row["id"],
+            "timestamp": row["timestamp"],
+            "bbox": row["bbox"],
+            "url": get_media_url(row["path"]) if row["path"] else None,
+            "capture": (
+                {
+                    "id": row["source_image_id"],
+                    "width": row["source_image__width"],
+                    "height": row["source_image__height"],
+                }
+                if row["source_image_id"]
+                else None
+            ),
+        }
+        for row in rows
+    ]
 
 
 def model_agreement_for_project(

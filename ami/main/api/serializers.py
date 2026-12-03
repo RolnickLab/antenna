@@ -1608,13 +1608,23 @@ class OccurrenceListSerializer(DefaultSerializer):
             "updated_at",
         ]
 
-    def get_detection_images(self, obj: Occurrence) -> list[str]:
+    # Where the cover images and the best prediction come from. These read the detections
+    # prefetch; OccurrenceDetailSerializer asks the database instead, since it has no prefetch.
+    def detection_image_urls(self, obj: Occurrence) -> list[str]:
         from ami.main.models_future.occurrences import detection_image_urls_from_prefetch
 
         return detection_image_urls_from_prefetch(obj, limit=self.detection_images_limit)
 
+    def best_prediction(self, obj: Occurrence) -> Classification | None:
+        from ami.main.models_future.occurrences import best_prediction_from_prefetch
+
+        return best_prediction_from_prefetch(obj)
+
+    def get_detection_images(self, obj: Occurrence) -> list[str]:
+        return self.detection_image_urls(obj)
+
     def get_determination_details(self, obj: Occurrence):
-        from ami.main.models_future.occurrences import best_identification_from_prefetch, best_prediction_from_prefetch
+        from ami.main.models_future.occurrences import best_identification_from_prefetch
 
         context = self.context
         # Add this occurrence to the context so that the nested serializers can access it
@@ -1632,7 +1642,7 @@ class OccurrenceListSerializer(DefaultSerializer):
         if identification:
             prediction = None
         else:
-            best_pred = best_prediction_from_prefetch(obj)
+            best_pred = self.best_prediction(obj)
             prediction = ClassificationNestedSerializer(best_pred, context=context).data if best_pred else None
 
         return dict(
@@ -1648,12 +1658,10 @@ class OccurrenceListSerializer(DefaultSerializer):
         Populated regardless of human verification status, so clients can always show
         the ML result alongside a human-set determination.
         """
-        from ami.main.models_future.occurrences import best_prediction_from_prefetch
-
         context = self.context
         context["occurrence"] = obj
 
-        prediction = best_prediction_from_prefetch(obj)
+        prediction = self.best_prediction(obj)
         if not prediction:
             return None
 
@@ -1692,6 +1700,31 @@ class OccurrenceSerializer(OccurrenceListSerializer):
         read_only_fields = [
             "determination_score",
         ]
+
+
+class OccurrenceDetailSerializer(OccurrenceSerializer):
+    """One occurrence without its detections, so it opens fast however long the track is.
+
+    The detections are paged from ``/detections/?occurrence=<id>``, and their positions are at
+    ``/occurrences/<id>/track/``. ``?with_detections=true`` and exports use ``OccurrenceSerializer``.
+    """
+
+    class Meta(OccurrenceSerializer.Meta):
+        fields = [field for field in OccurrenceSerializer.Meta.fields if field != "detections"]
+
+    def detection_image_urls(self, obj: Occurrence) -> list[str]:
+        from ami.main.models_future.occurrences import detection_image_urls
+
+        return detection_image_urls(obj.pk, limit=self.detection_images_limit)
+
+    def best_prediction(self, obj: Occurrence) -> Classification | None:
+        # Memoized: both determination_details and best_machine_prediction ask for it.
+        from ami.main.models_future.occurrences import best_predictions
+
+        cache = self.context.setdefault("_best_predictions", {})
+        if obj.pk not in cache:
+            cache[obj.pk] = best_predictions([obj.pk]).get(obj.pk)
+        return cache[obj.pk]
 
 
 class EventCaptureNestedSerializer(SourceImageThumbnailSerializer):
