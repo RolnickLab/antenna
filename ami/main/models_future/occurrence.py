@@ -11,8 +11,11 @@ Tracking issue: https://github.com/RolnickLab/antenna/issues/1271
 from __future__ import annotations
 
 import collections
+import dataclasses
+import typing
 from typing import TYPE_CHECKING
 
+from django.db import connection
 from django.db.models import Count, OuterRef, Prefetch, Q, QuerySet, Subquery
 
 from ami.main.models import Project, TaxonRank, User
@@ -73,11 +76,6 @@ def _detections_prefetch(*, ordering: tuple[str, ...], with_source_image: bool) 
     return Prefetch("detections", queryset=qs)
 
 
-def prefetch_detections_for_list() -> Prefetch:
-    """Detections + nested classifications, ordered for stable list image galleries."""
-    return _detections_prefetch(ordering=("frame_num", "timestamp"), with_source_image=False)
-
-
 def prefetch_detections_for_detail() -> Prefetch:
     """Detections + nested classifications + source_image, ordered most-recent-first.
 
@@ -100,7 +98,7 @@ def _require_prefetch(occurrence: Occurrence, *relations: str) -> None:
     if missing:
         raise RuntimeError(
             f"Occurrence {occurrence.pk} is missing prefetched relations {missing!r}. "
-            "Apply OccurrenceQuerySet.with_list_prefetches() / with_detail_prefetches() / "
+            "Apply OccurrenceQuerySet.with_detail_prefetches() / "
             "with_identifications() in the viewset's get_queryset()."
         )
 
@@ -170,6 +168,75 @@ def detection_image_urls_from_prefetch(occurrence: Occurrence, limit: int | None
     if limit is not None:
         detections = detections[:limit]
     return [get_media_url(det.path) for det in detections]
+
+
+# The occurrence list shows one cover image and the best machine prediction. Loading every detection
+# and classification to find them takes seconds on a page that holds long tracks, so the list asks
+# the database for just those two things, for the page's occurrences only. The detail view keeps the
+# full prefetch. Both follow the rules of the prefetch helpers above.
+_LIST_PREVIEWS_ATTR = "_list_previews"
+
+_BEST_PREDICTION_SQL = """
+    SELECT DISTINCT ON (occurrence_id) occurrence_id, id
+    FROM (
+        SELECT d.occurrence_id, c.id, c.terminal, c.score,
+            c.score = MAX(c.score) OVER (PARTITION BY d.occurrence_id, c.algorithm_id) AS top_of_algorithm
+        FROM main_classification c JOIN main_detection d ON d.id = c.detection_id
+        WHERE d.occurrence_id = ANY(%s) AND c.score IS NOT NULL
+    ) ranked
+    WHERE top_of_algorithm
+    ORDER BY occurrence_id, terminal DESC, score DESC, id DESC
+"""
+
+
+@dataclasses.dataclass(frozen=True)
+class ListPreviews:
+    cover_image_path: str | None
+    best_prediction: Classification | None
+
+
+def attach_list_previews(occurrences: typing.Sequence[Occurrence]) -> None:
+    """Attach each occurrence's cover image path and best machine prediction, in three queries.
+
+    The cover image is the first detection with an image, in the order the list prefetch used
+    (``frame_num``, then ``timestamp``). The best prediction follows ``best_prediction_from_prefetch``.
+    """
+    from ami.main.models import Classification, Detection
+
+    ids = [occurrence.pk for occurrence in occurrences]
+    covers = dict(
+        Detection.objects.filter(occurrence_id__in=ids)
+        .exclude(path=None)
+        .order_by("occurrence_id", "frame_num", "timestamp", "pk")
+        .distinct("occurrence_id")
+        .values_list("occurrence_id", "path")
+    )
+    best_ids: dict[int, int] = {}
+    if ids:
+        with connection.cursor() as cursor:
+            cursor.execute(_BEST_PREDICTION_SQL, [ids])
+            best_ids = dict(cursor.fetchall())
+    predictions = Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm").in_bulk(
+        best_ids.values()
+    )
+    for occurrence in occurrences:
+        best_id = best_ids.get(occurrence.pk)
+        setattr(
+            occurrence,
+            _LIST_PREVIEWS_ATTR,
+            ListPreviews(covers.get(occurrence.pk), predictions.get(best_id) if best_id else None),
+        )
+
+
+def list_previews(occurrence: Occurrence) -> ListPreviews:
+    """The previews ``attach_list_previews`` attached. Strict: raises if they were not attached."""
+    previews = getattr(occurrence, _LIST_PREVIEWS_ATTR, None)
+    if previews is None:
+        raise RuntimeError(
+            f"Occurrence {occurrence.pk} has no list previews. "
+            "Call attach_list_previews() on the page in the viewset."
+        )
+    return previews
 
 
 def model_agreement_for_project(

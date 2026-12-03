@@ -38,7 +38,11 @@ from ami.main.api.occurrence_history.timeline import occurrence_timeline
 from ami.main.api.schemas import limit_doc_param, project_id_doc_param
 from ami.main.api.serializers import TagSerializer
 from ami.main.models_future.identifications import create_identifications_batch, resolve_occurrences
-from ami.main.models_future.occurrence import model_agreement_for_project, top_identifiers_for_project
+from ami.main.models_future.occurrence import (
+    attach_list_previews,
+    model_agreement_for_project,
+    top_identifiers_for_project,
+)
 from ami.ml.embeddings.reader import algorithm_with_most_vectors, representative_embeddings
 from ami.ml.models.algorithm import Algorithm
 from ami.ml.serializers import AlgorithmSerializer
@@ -1616,6 +1620,13 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
     # serialize the occurrence, and the default filters, which shape lists, do not hide it.
     HISTORY_ACTIONS = ("history",)
 
+    def paginate_queryset(self, queryset):
+        """Attach the list's cover images and best predictions to the page, without loading its detections."""
+        page = super().paginate_queryset(queryset)
+        if page is not None and self.action == "list":
+            attach_list_previews(page)
+        return page
+
     def get_queryset(self) -> QuerySet["Occurrence"]:
         project = self.get_active_project()
         qs = super().get_queryset().valid()  # type: ignore
@@ -1642,7 +1653,6 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         # The occurrence being compared against stays in its own list even if the defaults hide it.
         qs = qs.apply_default_filters(project, self.request, keep_pk=seed_id)  # type: ignore
         if self.action == "list":
-            qs = qs.with_list_prefetches()  # type: ignore
             qs = qs.annotate(
                 path_length=PerOccurrenceSQL(LIVE_PATH_LENGTH_SQL, (), output_field=models.FloatField()),
                 label_agreement=PerOccurrenceSQL(LIVE_LABEL_AGREEMENT_SQL, (), output_field=models.FloatField()),
