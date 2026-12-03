@@ -1,5 +1,22 @@
-import { TableColumn, TableSortSettings } from 'nova-ui-kit'
+import type { TableColumn, TableSortSettings } from 'nova-ui-kit'
 import { useUserPreferences } from './userPreferences/userPreferencesContext'
+
+type ColumnSettingsValues = { [columnKey: string]: boolean }
+
+/**
+ * True when the user hid a column in "Table columns" but the list is sorted by
+ * it, so the table shows it anyway. The "Table columns" popover uses this to
+ * mark the column, so the checkbox matches what is on screen.
+ */
+export const isShownBySort = (
+  column: { id: string; sortField?: string },
+  columnSettings: ColumnSettingsValues,
+  sort?: TableSortSettings
+) =>
+  !columnSettings[column.id] &&
+  !!sort &&
+  !!column.sortField &&
+  column.sortField === sort.field
 
 /**
  * Returns the columns a table should draw: the ones the user enabled in "Table
@@ -8,20 +25,22 @@ import { useUserPreferences } from './userPreferences/userPreferencesContext'
  * rows but hides the values that explain the order. The saved column preferences
  * are not changed, so clearing the sort restores the user's own selection.
  *
+ * Columns without a name, such as row actions, are always drawn. They have no
+ * checkbox in "Table columns", so the user cannot hide them.
+ *
  * Pass only a sort the user chose. A page's default sort should not override a
  * column the user hid on purpose.
  */
 export const getVisibleColumns = <T,>(
   columns: TableColumn<T>[],
-  columnSettings: { [columnKey: string]: boolean },
-  sort?: TableSortSettings,
-  alwaysVisible: string[] = []
+  columnSettings: ColumnSettingsValues,
+  sort?: TableSortSettings
 ) =>
   columns.filter(
     (column) =>
-      alwaysVisible.includes(column.id) ||
+      !column.name.length ||
       !!columnSettings[column.id] ||
-      (!!sort && !!column.sortField && column.sortField === sort.field)
+      isShownBySort(column, columnSettings, sort)
   )
 
 export const useColumnSettings = (

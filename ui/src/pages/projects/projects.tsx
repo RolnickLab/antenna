@@ -138,6 +138,7 @@ export const Projects = () => {
           columns={columns}
           columnSettings={columnSettings}
           onColumnSettingsChange={setColumnSettings}
+          sort={selectedSort}
         />
       </PageHeader>
       {projects && projects.length === 0 && canCreate && !search ? (

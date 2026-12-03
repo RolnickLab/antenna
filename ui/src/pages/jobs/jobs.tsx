@@ -79,14 +79,14 @@ export const Jobs = () => {
             columns={tableColumns}
             columnSettings={columnSettings}
             onColumnSettingsChange={setColumnSettings}
+            sort={selectedSort}
           />
         </PageHeader>
         <Table
           columns={getVisibleColumns(
             tableColumns,
             columnSettings,
-            selectedSort,
-            ['actions']
+            selectedSort
           )}
           error={error}
           items={jobs}

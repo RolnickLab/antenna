@@ -109,6 +109,7 @@ export const Captures = () => {
             columns={tableColumns}
             columnSettings={columnSettings}
             onColumnSettingsChange={setColumnSettings}
+            sort={selectedSort}
           />
         </PageHeader>
         {selectedView === 'table' && (
@@ -116,8 +117,7 @@ export const Captures = () => {
             columns={getVisibleColumns(
               tableColumns,
               columnSettings,
-              selectedSort,
-              ['actions']
+              selectedSort
             )}
             error={error}
             isLoading={isLoading}

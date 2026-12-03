@@ -62,12 +62,11 @@ export const Deployments = () => {
           columns={tableColumns}
           columnSettings={columnSettings}
           onColumnSettingsChange={setColumnSettings}
+          sort={selectedSort}
         />
       </PageHeader>
       <Table
-        columns={getVisibleColumns(tableColumns, columnSettings, selectedSort, [
-          'actions',
-        ])}
+        columns={getVisibleColumns(tableColumns, columnSettings, selectedSort)}
         error={error}
         isLoading={!id && isLoading}
         items={deployments}

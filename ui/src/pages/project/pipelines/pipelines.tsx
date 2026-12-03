@@ -1,18 +1,12 @@
 import { usePipelines } from 'data-services/hooks/pipelines/usePipelines'
 import { useProjectDetails } from 'data-services/hooks/projects/useProjectDetails'
-import {
-  ColumnSettings,
-  PageHeader,
-  PaginationBar,
-  Table,
-  TableSortSettings,
-} from 'nova-ui-kit'
+import { ColumnSettings, PageHeader, PaginationBar, Table } from 'nova-ui-kit'
 import { PipelineDetailsDialog } from 'pages/pipeline-details/pipeline-details-dialog'
-import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
 import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { usePagination } from 'utils/usePagination'
+import { useSort } from 'utils/useSort'
 import { columns } from './pipelines-columns'
 
 export const Pipelines = () => {
@@ -23,7 +17,7 @@ export const Pipelines = () => {
     default: true,
     description: true,
   })
-  const [sort, setSort] = useState<TableSortSettings | undefined>({
+  const { sort, selectedSort, setSort } = useSort({
     field: 'id',
     order: 'asc',
   })
@@ -50,6 +44,7 @@ export const Pipelines = () => {
           columns={columns(projectId as string)}
           columnSettings={columnSettings}
           onColumnSettingsChange={setColumnSettings}
+          sort={selectedSort}
         />
       </PageHeader>
       <Table
@@ -59,7 +54,7 @@ export const Pipelines = () => {
             project?.settings.defaultProcessingPipeline?.id
           ),
           columnSettings,
-          sort
+          selectedSort
         )}
         error={error}
         isLoading={isLoading}

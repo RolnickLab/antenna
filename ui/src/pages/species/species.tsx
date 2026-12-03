@@ -221,6 +221,7 @@ export const Species = () => {
               columns={columns({ projectId: projectId as string })}
               columnSettings={columnSettings}
               onColumnSettingsChange={setColumnSettings}
+              sort={selectedSort}
             />
           </PageHeader>
           {selectedView === 'table' && (

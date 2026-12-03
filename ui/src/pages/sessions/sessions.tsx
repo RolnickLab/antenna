@@ -89,6 +89,7 @@ export const Sessions = () => {
               columns={tableColumns}
               columnSettings={columnSettings}
               onColumnSettingsChange={setColumnSettings}
+              sort={selectedSort}
             />
           </PageHeader>
           {selectedView === 'table' && (
