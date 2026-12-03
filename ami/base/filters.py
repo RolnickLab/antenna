@@ -23,7 +23,23 @@ class RelatedIdFilter(NumberFilter):
     field_class = IntegerField
 
 
+def _orders_by_pk(term) -> bool:
+    """Return True if one ``order_by`` term (a string or an ``OrderBy`` expression) sorts by the primary key."""
+    if isinstance(term, str):
+        return term.lstrip("-") in ("pk", "id")
+    return getattr(getattr(term, "expression", None), "name", None) in ("pk", "id")
+
+
 class NullsLastOrderingFilter(OrderingFilter):
+    """
+    Sort list views by ``?ordering=``, with nulls last, and always end the sort with the primary key.
+
+    Rows that tie on every sort field, such as the many rows with a null or equal value, need a fixed
+    order, or a row can move between pages from one request to the next. This also applies when the
+    request has no ``?ordering=`` and the model's ``Meta.ordering`` is used, because that ordering is
+    not unique for several models (occurrences, captures and sessions, for example).
+    """
+
     def get_ordering(self, request, queryset, view):
         values = super().get_ordering(request, queryset, view)
         if not values:
@@ -31,11 +47,21 @@ class NullsLastOrderingFilter(OrderingFilter):
         ordering = [
             OrderBy(F(value.lstrip("-")), descending=value.startswith("-"), nulls_last=True) for value in values
         ]
-        # Rows that tie on every requested field, such as the many rows with a null or equal value,
-        # need a fixed order, or a row can move between pages from one request to the next.
-        if not any(value.lstrip("-") in ("pk", "id") for value in values):
+        if not any(_orders_by_pk(value) for value in values):
             ordering.append(OrderBy(F("pk")))
         return ordering
+
+    def filter_queryset(self, request, queryset, view):
+        ordering = self.get_ordering(request, queryset, view)
+        if ordering:
+            return queryset.order_by(*ordering)
+        # No requested or view-level ordering: keep the queryset's own order, then the primary key.
+        current = list(queryset.query.order_by)
+        if not current and queryset.query.default_ordering:
+            current = list(queryset.model._meta.ordering)
+        if any(_orders_by_pk(term) for term in current):
+            return queryset
+        return queryset.order_by(*current, "pk")
 
 
 class ThresholdFilter(BaseFilterBackend):

@@ -7279,6 +7279,21 @@ class TestOccurrenceOrderingTiebreak(APITestCase):
         self.assertEqual(self._ids("detections_count"), [self.tie_a.pk, self.tie_b.pk, self.most.pk])
         self.assertEqual(self._ids("-detections_count"), [self.most.pk, self.tie_a.pk, self.tie_b.pk])
 
+    def test_paging_without_ordering_has_no_repeated_or_missing_rows(self):
+        # Every occurrence here has the same determination score, so the model's default
+        # ordering (-determination_score) ties on all rows. Only the pk key keeps pages apart.
+        for _ in range(4):
+            self._make_occurrence(detections=1)
+        expected = list(Occurrence.objects.filter(project=self.project).order_by("pk").values_list("pk", flat=True))
+
+        paged: list[int] = []
+        for offset in range(0, len(expected), 2):
+            response = self.client.get(f"/api/v2/occurrences/?project_id={self.project.pk}&limit=2&offset={offset}")
+            self.assertEqual(response.status_code, 200)
+            paged.extend(row["id"] for row in response.json()["results"])
+
+        self.assertEqual(paged, expected)
+
     def test_filter_appends_pk_only_when_not_already_requested(self):
         from rest_framework.request import Request
 
@@ -7295,6 +7310,15 @@ class TestOccurrenceOrderingTiebreak(APITestCase):
 
         self.assertEqual(expressions("-detections_count"), [("detections_count", True), ("pk", False)])
         self.assertEqual(expressions("-id"), [("id", True)])
+
+        # Without ?ordering=, the model's default ordering applies and still ends with pk.
+        unordered_request = Request(APIRequestFactory().get("/"))
+        default = NullsLastOrderingFilter().filter_queryset(unordered_request, Occurrence.objects.all(), View())
+        self.assertEqual(list(default.query.order_by), ["-determination_score", "pk"])
+        by_id = NullsLastOrderingFilter().filter_queryset(
+            unordered_request, Occurrence.objects.order_by("-id"), View()
+        )
+        self.assertEqual(list(by_id.query.order_by), ["-id"])
 
 
 class TestCleanupNullOnlyOccurrencesCommand(TestCase):
