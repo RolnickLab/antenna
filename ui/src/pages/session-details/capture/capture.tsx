@@ -18,6 +18,7 @@ import {
 import { SCORE_THRESHOLDS } from 'utils/constants'
 import { STRING, translate } from 'utils/language'
 import { useActiveCaptureId } from '../hooks/useActiveCapture'
+import { useActiveDetection } from '../hooks/useActiveDetection'
 import { useActiveOccurrences } from '../hooks/useActiveOccurrences'
 import { BoxStyle, bboxToPercentStyle } from './bbox'
 import { CaptureGhostTrail } from './capture-ghost-trail'
@@ -65,8 +66,24 @@ export const Capture = ({
   transformRef,
   width,
 }: CaptureProps) => {
-  const { activeOccurrences } = useActiveOccurrences()
+  const { activeOccurrences, setActiveOccurrences } = useActiveOccurrences()
   const { setActiveCaptureId } = useActiveCaptureId()
+  const { activeDetectionId } = useActiveDetection()
+  // A link can point at a detection rather than an occurrence, because a detection's id
+  // stays the same when the occurrence it belongs to changes. Following one selects the
+  // occurrence that holds that detection now.
+  const linkedOccurrenceId = activeDetectionId
+    ? detections.find((detection) => detection.id === activeDetectionId)
+        ?.occurrenceId
+    : undefined
+
+  useEffect(() => {
+    if (!linkedOccurrenceId || activeOccurrences.includes(linkedOccurrenceId)) {
+      return
+    }
+
+    setActiveOccurrences([...activeOccurrences, linkedOccurrenceId])
+  }, [linkedOccurrenceId, activeOccurrences, setActiveOccurrences])
 
   // Which occurrence the operator asked to see the path of. Kept while that
   // occurrence stays selected, so stepping between captures redraws the same path.

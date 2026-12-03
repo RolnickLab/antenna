@@ -1,3 +1,4 @@
+import { CopyLinkButton } from 'components/copy-link-button/copy-link-button'
 import { DeterminationScore } from 'components/determination-score'
 import { PathFrame } from 'data-services/models/occurrence-path'
 import { Loader2Icon, RouteIcon, XIcon } from 'lucide-react'
@@ -5,6 +6,7 @@ import { Button } from 'nova-ui-kit'
 import { ReactNode } from 'react'
 import { getFormatedTimeString } from 'utils/date/getFormatedTimeString/getFormatedTimeString'
 import { STRING, translate } from 'utils/language'
+import { buildDetectionLink } from '../hooks/useActiveDetection'
 
 export interface ToolbarOccurrence {
   /** Detections in the occurrence, when the capture says; unknown until the path loads. */
@@ -186,7 +188,13 @@ export const OccurrenceToolbar = ({
           <IdRow
             label={translate(STRING.FIELD_LABEL_DETECTION_ID)}
             value={detectionId}
-          />
+          >
+            {/* A detection keeps its id when its occurrence changes, so this link
+                still finds the box. */}
+            <CopyLinkButton
+              value={buildDetectionLink(window.location.href, detectionId)}
+            />
+          </IdRow>
         ) : null}
       </div>
 
