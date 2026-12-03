@@ -85,6 +85,18 @@ def processed_captures(event: Event) -> list[SourceImage]:
     )
 
 
+def unprocessed_captures(event: Event) -> int:
+    """How many of the session's timed captures have no detection row, so no one has processed them yet.
+
+    A run leaves them out and links their neighbours across them, so the count is reported as a warning.
+    """
+    return (
+        SourceImage.objects.filter(event=event, timestamp__isnull=False)
+        .exclude(Exists(Detection.objects.filter(source_image=OuterRef("pk"))))
+        .count()
+    )
+
+
 @dataclasses.dataclass
 class SessionPlan:
     """What a run would change in one session, worked out without writing anything.
@@ -106,6 +118,8 @@ class SessionPlan:
     links_refused: int
     transitions_too_far_apart: int
     transitions_without_dimensions: int
+    # Timed captures of the session that no one has processed yet; the run left them out.
+    unprocessed_captures: int = 0
 
     def occurrence_ids(self) -> set[int]:
         return {occurrence_id for _, occurrence_id in self.snapshot.values() if occurrence_id is not None}
@@ -166,6 +180,12 @@ def plan_session_links(
     source_images = processed_captures(event)
     if len(source_images) < 2:
         raise SkipSession("it has fewer than two processed captures")
+    unprocessed = unprocessed_captures(event)
+    if unprocessed:
+        logger.warning(
+            f"Session {event.pk} has {unprocessed} capture(s) that are not processed yet. They were left out, "
+            "and detections were linked across them."
+        )
     detections = session_detections(source_images, config.detection_algorithm_id)
     if not detections:
         chosen = " from the chosen detector" if config.detection_algorithm_id is not None else ""
@@ -221,6 +241,7 @@ def plan_session_links(
         links_refused=len(links) - len(made),
         transitions_too_far_apart=too_far,
         transitions_without_dimensions=without_dimensions,
+        unprocessed_captures=unprocessed,
     )
 
 
@@ -292,6 +313,8 @@ def preview_counts(plan: SessionPlan, emptied: dict[int, int] | None = None) -> 
         "occurrences_merged": len(emptied),
         "transitions_too_far_apart": plan.transitions_too_far_apart,
         "transitions_without_dimensions": plan.transitions_without_dimensions,
+        "unprocessed_captures": plan.unprocessed_captures,
+        "sessions_with_unprocessed_captures": int(plan.unprocessed_captures > 0),
     }
 
 
@@ -374,6 +397,7 @@ def record_tracking_results(
             "previous_occurrence_ids": group.previous_occurrence_ids,
             "moved_identifications": moved_identifications.get(keeper.pk, []),
             "withdrawn_identification_ids": withdrawn.get(keeper.pk, []),
+            "unprocessed_captures": plan.unprocessed_captures,
         }
         if keeper.pk in earlier:
             result, *others = earlier[keeper.pk]
@@ -699,6 +723,9 @@ class TrackingTask(BasePostProcessingTask):
             metrics["Identifications moved"] = totals["identifications_moved"]
         if self.config.max_capture_interval_seconds is not None:
             metrics["Capture pairs too far apart to compare"] = totals["transitions_too_far_apart"]
+        if totals["unprocessed_captures"]:
+            metrics["Captures not processed yet"] = totals["unprocessed_captures"]
+            metrics["Sessions with captures not processed yet"] = totals["sessions_with_unprocessed_captures"]
         # The job still succeeds when every session is skipped, so this line is written on every run:
         # a retry keeps text params, and a stale line would contradict the counts.
         if failed_event_ids:

@@ -53,6 +53,9 @@ class TrackingResultData(DeterminationSnapshot):
     # run made from it, or None when its link is older, was refused, or it is the last. See #1412 for the
     # planned shape.
     link_costs: list[float | None] = []
+    # Timed captures of the session that no one had processed when the run happened. The run left them
+    # out and linked detections across them, so the track may miss what they would add.
+    unprocessed_captures: int = 0
     # Occurrences the run folded into this one. They are deleted, so these are plain ids, not references.
     merged_occurrence_ids: list[int] = []
     # The grouping before the run, so a reset can restore it: the occurrence's detections in capture order,

@@ -264,7 +264,17 @@ export const AlgorithmResult = ({
           {
             label: translate(STRING.HISTORY_TRACKING_MERGED),
             value: data.merged_occurrence_ids.length,
-          }
+          },
+          ...(data.unprocessed_captures
+            ? [
+                {
+                  label: translate(STRING.HISTORY_TRACKING_UNPROCESSED),
+                  value: translate(STRING.HISTORY_TRACKING_UNPROCESSED_VALUE, {
+                    count: `${data.unprocessed_captures}`,
+                  }),
+                },
+              ]
+            : [])
         )
         break
       }

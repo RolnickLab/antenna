@@ -562,6 +562,32 @@ class TestTrackingResults(_TrackingCase):
         self.assertIsInstance(costs[1], float)
         self.assertIsNone(costs[2])
 
+    def test_captures_not_processed_yet_are_counted_and_warned_about(self):
+        """A run links across a capture no one has processed, and says so on the job, in the log and on the result.
+
+        Without the count, a track that misses that capture's detections looks complete.
+        """
+        captures = create_session(self.deployment, [[BOX], None, [BOX]], self.taxa[0])
+        job = self.make_job()
+        with self.assertLogs(logger, level="WARNING") as logs:
+            self.run_task(captures[0].event, job=job)
+
+        self.assertTrue(any("1 capture(s) that are not processed yet" in line for line in logs.output))
+        params = self.job_params(job)
+        self.assertEqual(params["Captures not processed yet"], 1)
+        self.assertEqual(params["Sessions with captures not processed yet"], 1)
+        result = AlgorithmResult.objects.get(occurrence__event=captures[0].event, kind="tracking")
+        self.assertEqual(result.data["unprocessed_captures"], 1)
+
+    def test_a_fully_processed_session_reports_no_unprocessed_captures(self):
+        captures = create_session(self.deployment, [[BOX], [BOX]], self.taxa[0])
+        job = self.make_job()
+        self.run_task(captures[0].event, job=job)
+
+        self.assertNotIn("Captures not processed yet", self.job_params(job))
+        result = AlgorithmResult.objects.get(occurrence__event=captures[0].event, kind="tracking")
+        self.assertEqual(result.data["unprocessed_captures"], 0)
+
     def test_a_retried_job_with_nothing_new_records_no_second_result(self):
         captures = create_session(self.deployment, [[BOX], [BOX], [BOX]], self.taxa[0])
         job = self.make_job()

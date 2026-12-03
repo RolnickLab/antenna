@@ -109,6 +109,8 @@ export interface TrackingResultData extends ServerDeterminationSnapshot {
   link_costs: (number | null)[]
   /** Occurrences the run folded into this one; they no longer exist. */
   merged_occurrence_ids: number[]
+  /** Timed captures of the session that were not processed when it was tracked; missing on older results. */
+  unprocessed_captures?: number
   /** The mean distance per step between detection centres as a fraction of the image diagonal. */
   motion: number
   /** The total distance between detection centres as a fraction of the image diagonal. */
