@@ -65,8 +65,7 @@ class NoObjectPermissionsMixin:
     Return an empty ``user_permissions`` list instead of looking it up for each object.
 
     Use it on read-only objects nested in other responses, where the client does not need
-    per-object permissions and the lookup would cost several queries per object.
-    List it before the serializer base class. See #1430 for removing the per-object cost everywhere.
+    per-object permissions. List it before the serializer base class.
     """
 
     def get_permissions(self, instance, instance_data):

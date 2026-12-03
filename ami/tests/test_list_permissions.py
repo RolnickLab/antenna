@@ -1,4 +1,6 @@
-"""List endpoints resolve the caller's permissions once per request, not once per row. See #1430."""
+"""API responses resolve the caller's permissions once per project per request, not once per object. See #1430."""
+
+import datetime
 
 from django.contrib.auth.models import AnonymousUser
 from django.db import connection
@@ -6,15 +8,15 @@ from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIRequestFactory, APITestCase
 
-from ami.base.permissions import get_permission_checker
+from ami.base.permissions import get_permission_checker, request_has_role
 from ami.jobs.models import Job
 from ami.main.api.serializers import MinimalEventNestedSerializer
-from ami.main.models import Identification, Occurrence, Project, SourceImageCollection, Taxon
+from ami.main.models import Detection, Identification, Occurrence, Project, SourceImageCollection, Taxon
 from ami.ml.serializers import MinimalCategoryMapNestedSerializer
 from ami.tests.fixtures.main import create_captures, create_occurrences, create_taxa, setup_test_project
 from ami.tests.fixtures.queries import no_query_cache
 from ami.users.models import User
-from ami.users.roles import ProjectManager
+from ami.users.roles import BasicMember, ProjectManager
 
 PERMISSION_TABLES = ("guardian_", "auth_permission", "auth_group", 'from "main_project"')
 
@@ -111,6 +113,41 @@ class ListPermissionQueryCountTests(ListPermissionsTestBase):
         large_total, _, large_rows = self.count_queries(url)
         self.assertEqual((small_rows, large_rows), (3, 6))
         self.assertEqual((small_total, large_total), (8, 8))
+
+
+class NestedPermissionQueryCountTests(ListPermissionsTestBase):
+    """A detail response with many nested objects looks up permissions as often as one with few."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.project = build_project(1, cls.member, cls.manager)
+        cls.occurrence = Occurrence.objects.get(project=cls.project)
+
+    def add_detections(self, count: int):
+        source_image = self.occurrence.detections.first().source_image
+        for i in range(count):
+            detection = Detection.objects.create(
+                source_image=source_image, occurrence=self.occurrence, bbox=[0.1, 0.1, 0.2, 0.2], path=f"d{i}.jpg"
+            )
+            detection.classifications.create(
+                taxon=self.occurrence.determination, score=0.5, timestamp=datetime.datetime.now()
+            )
+
+    def permission_queries(self) -> int:
+        self.client.force_authenticate(self.member)
+        connection.queries_log.clear()
+        with no_query_cache(), CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(f"/api/v2/occurrences/{self.occurrence.pk}/")
+        self.assertEqual(response.status_code, 200)
+        sql = [q["sql"].lower() for q in ctx.captured_queries]
+        return len([q for q in sql if any(table in q for table in PERMISSION_TABLES)])
+
+    def test_occurrence_detail_does_not_look_up_permissions_per_detection(self):
+        self.permission_queries()
+        few = self.permission_queries()
+        self.add_detections(5)
+        self.assertEqual(self.permission_queries(), few)
 
 
 class ListPermissionMatrixTests(ListPermissionsTestBase):
@@ -237,6 +274,24 @@ class PermissionCheckerScopeTests(TestCase):
         other_request = APIRequestFactory().get("/")
         other_request.user = user
         self.assertIsNot(get_permission_checker(other_request), checker)
+
+    def test_role_change_within_a_request_is_seen_by_later_lookups(self):
+        """A view that grants or revokes a role and then serializes must report the new permissions."""
+        project, _ = setup_test_project(reuse=False)
+        user = User.objects.create_user(email="checker-role-change@insectai.org")
+        request = APIRequestFactory().get("/")
+        request.user = user
+        update = Project.Permissions.UPDATE_PROJECT
+
+        self.assertNotIn(update, get_permission_checker(request).get_perms(project))
+        ProjectManager.assign_user(user, project)
+        self.assertIn(update, get_permission_checker(request).get_perms(project))
+        self.assertTrue(request_has_role(request, ProjectManager, project))
+
+        ProjectManager.unassign_user(user, project)
+        BasicMember.assign_user(user, project)
+        self.assertNotIn(update, get_permission_checker(request).get_perms(project))
+        self.assertFalse(request_has_role(request, ProjectManager, project))
 
     def test_minimal_nested_references_need_no_queries(self):
         """A minimal nested reference is a placeholder built from an id, so it has no project to look up."""
