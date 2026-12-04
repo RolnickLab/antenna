@@ -4234,27 +4234,30 @@ class TestOccurrenceDetailWithoutDetections(APITestCase):
     and the items from ``/occurrences/<id>/track/`` must list every detection, in the same order.
     """
 
-    def setUp(self):
-        self.project, self.deployment = setup_test_project()
-        create_taxa(self.project)
-        create_captures(deployment=self.deployment, num_nights=1, images_per_night=6)
-        self.project.default_filters_score_threshold = 0.0
-        self.project.save()
-        create_occurrences(deployment=self.deployment, num=2, determination_score=0.9)
-        self.occurrence = Occurrence.objects.filter(project=self.project).order_by("pk").first()
-        assert self.occurrence is not None
-        seed = self.occurrence.detections.first()
+    @classmethod
+    def setUpTestData(cls):
+        cls.project, cls.deployment = setup_test_project()
+        create_taxa(cls.project)
+        create_captures(deployment=cls.deployment, num_nights=1, images_per_night=6)
+        cls.project.default_filters_score_threshold = 0.0
+        cls.project.save()
+        create_occurrences(deployment=cls.deployment, num=2, determination_score=0.9)
+        cls.occurrence = Occurrence.objects.filter(project=cls.project).order_by("pk").first()
+        assert cls.occurrence is not None
+        seed = cls.occurrence.detections.first()
         assert seed is not None
         # Add detections on the other captures, so the track has several frames in time order.
-        for source_image in SourceImage.objects.filter(deployment=self.deployment).exclude(pk=seed.source_image_id):
+        for source_image in SourceImage.objects.filter(deployment=cls.deployment).exclude(pk=seed.source_image_id):
             Detection.objects.create(
                 source_image=source_image,
-                occurrence=self.occurrence,
+                occurrence=cls.occurrence,
                 timestamp=source_image.timestamp,
                 bbox=[10, 10, 20, 20],
                 path=f"detections/track_{source_image.pk}.jpg",
             )
-        self.user = User.objects.create_user(email="detail-lean@insectai.org", is_staff=False, is_superuser=False)
+        cls.user = User.objects.create_user(email="detail-lean@insectai.org", is_staff=False, is_superuser=False)
+
+    def setUp(self):
         self.client.force_authenticate(user=self.user)
 
     def _get(self, url: str):
@@ -4303,6 +4306,9 @@ class TestOccurrenceDetailWithoutDetections(APITestCase):
         self.assertEqual(lean["determination_details"], full["determination_details"])
 
     def test_pages_and_track_list_every_detection_in_the_same_order(self):
+        """Also for an occurrence the project's default filters hide: the track and pages ignore them."""
+        self.project.default_filters_score_threshold = 1.0
+        self.project.save()
         expected = list(self.occurrence.detections.order_by("timestamp", "pk").values_list("pk", flat=True))
         track = self._get(f"/api/v2/occurrences/{self.occurrence.pk}/track/?project_id={self.project.pk}")
         self.assertEqual([item["id"] for item in track], expected)
@@ -4344,30 +4350,25 @@ class TestOccurrenceDetailWithoutDetections(APITestCase):
             paged += [item["id"] for item in page["results"]]
         self.assertEqual(paged, expected)
 
-    @override_settings(CACHALOT_ENABLED=False)
     def test_page_query_count_does_not_grow_with_page_size(self):
-        """Each frame's capture, classifications and permissions are loaded per page, not per detection."""
+        """Each frame's capture and classifications are loaded once per page, not once per detection."""
         from django.core.cache import caches
         from django.test.utils import CaptureQueriesContext
 
+        from ami.tests.fixtures.queries import no_query_cache
+
         def count(limit: int) -> int:
             caches["default"].clear()
-            with CaptureQueriesContext(connection) as ctx:
+            with no_query_cache(), CaptureQueriesContext(connection) as ctx:
                 self._get(
                     f"/api/v2/detections/?project_id={self.project.pk}&occurrence={self.occurrence.pk}&limit={limit}"
                 )
             return len(ctx.captured_queries)
 
-        # The first request also resolves the user's permissions, which are then reused. Two page sizes
-        # requested for the first time after it must cost the same.
+        # The first request warms what every request reuses. Two page sizes requested for the first time
+        # after it must cost the same.
         count(5)
         self.assertEqual(count(2), count(4))
-
-    def test_track_is_available_for_an_occurrence_the_defaults_hide(self):
-        self.project.default_filters_score_threshold = 1.0
-        self.project.save()
-        track = self.client.get(f"/api/v2/occurrences/{self.occurrence.pk}/track/?project_id={self.project.pk}")
-        self.assertEqual(track.status_code, status.HTTP_200_OK)
 
 
 class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):
