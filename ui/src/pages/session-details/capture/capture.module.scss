@@ -72,7 +72,7 @@ $inverse-zoom: var(--inverse-zoom, 1);
   position: absolute;
   box-sizing: border-box;
   padding: 0;
-  border: 1.5px dashed transparent;
+  border: none;
   border-radius: 2px;
   background: none;
   overflow: hidden;
@@ -91,6 +91,15 @@ $inverse-zoom: var(--inverse-zoom, 1);
     height: 100%;
     object-fit: cover;
   }
+}
+
+// The dashed outline of a path frame, drawn over its crop.
+.ghostStroke {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
 .details {
@@ -112,29 +121,31 @@ $inverse-zoom: var(--inverse-zoom, 1);
   padding: 0;
   border: 0;
   background: none;
-  outline: calc(2px * #{$inverse-zoom}) solid var(--color-success);
   border-radius: 2px;
+  // Rings are box-shadows, not outlines: browsers round an outline up to 1px of the
+  // unzoomed image, which at high zoom is a thick band. A box-shadow is not rounded.
+  --box-color: var(--color-success);
+  box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--box-color);
 
   &.warning {
-    outline-color: var(--color-warning);
+    --box-color: var(--color-warning);
   }
 
   &.alert {
-    outline-color: var(--color-destructive);
+    --box-color: var(--color-destructive);
   }
 
   &.filtered {
-    outline: calc(2px * #{$inverse-zoom}) solid var(--color-neutral-500);
+    --box-color: var(--color-neutral-500);
   }
 
-  // A selected box keeps the colour of its confidence score. A white ring between the
-  // box and its outline sets it apart from the others, and a thin dark ring outside the
-  // outline keeps it visible on light backgrounds, such as a white sheet. The 7px dark
-  // ring is SELECTED_RING_OUTSET in ghost-labels.ts; change both together.
+  // A selected box keeps the colour of its confidence score. From the box outwards:
+  // 2px white to set it apart from the others, 3px of the score colour, 2px dark to keep
+  // it visible on light backgrounds such as a white sheet, then a soft glow. The dark
+  // ring ends 7px out, which is SELECTED_RING_OUTSET in ghost-labels.ts; change both.
   &.active {
-    outline-width: calc(3px * #{$inverse-zoom});
-    outline-offset: calc(2px * #{$inverse-zoom});
     box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--color-generic-white),
+      0 0 0 calc(5px * #{$inverse-zoom}) var(--box-color),
       0 0 0 calc(7px * #{$inverse-zoom}) var(--color-generic-black),
       0 0 calc(12px * #{$inverse-zoom}) calc(8px * #{$inverse-zoom})
         color-mix(in srgb, var(--color-generic-white) 45%, transparent);
