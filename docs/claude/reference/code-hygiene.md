@@ -183,12 +183,60 @@ What to do in new and edited tests:
 - Patch the transport for anything that would leave the process. A test that needs a processing
   service should get a stub, not a live endpoint.
 - Before adding a test, check whether another test already proves the same thing at the same layer.
-  Before merging, sort the tests a PR adds into those that prove something new, those that repeat
-  another test, and those whose name claims more than the body checks; cut the second kind and
-  rewrite the third. Readable repetition inside a test is fine; a test that proves nothing new is
-  not.
+  Before merging, run the cruft check below. Readable repetition inside a test is fine; a test that
+  proves nothing new is not.
 - Single-row fixtures cannot catch N+1 queries, so query-count tests need several rows (see the
   checklist in `.agents/AGENTS.md`).
+
+### Checking a PR's tests for cruft
+
+Tests are easy to add during review and hard to remove after merge. Run this check before a PR
+leaves draft, after each review round that adds tests, and on every PR in a series of split or
+stacked PRs. A read-only agent can do it for one PR in a few minutes.
+
+1. List each test the PR adds or changes, with its file, line, size and base class.
+2. Search `main` for tests of the same endpoint, permission matrix or helper. Do this before you
+   call a test new.
+3. Give each test one verdict:
+   - **Keep:** it protects an invariant that no other test protects. Name the invariant. The best
+     tests to keep fail on `main` and pass on the branch.
+   - **Merge:** it overlaps another test in the PR or on `main`. Name that test and say how to
+     combine them. Several one-case tests of one function usually become one table with `subTest`.
+   - **Cut:** it repeats a test on `main`, tests Django or a library, tests a helper again that a
+     higher-level test already covers, or is a probe left over from debugging.
+   - **Rewrite:** its name or docstring claims more than it checks, or it asserts how the code
+     works instead of what it does.
+4. Look for the slow patterns in the list above: `setUp` that could be `setUpTestData`, a fixture
+   that builds much more than the test needs, `TransactionTestCase` without a stated reason, and
+   several projects built for one test file.
+5. In a series of PRs, compare the PRs with each other. When one PR changes a response, a test in
+   another PR can continue to pass although it no longer tests anything.
+6. List gaps as well as cruft. An example is two implementations of one rule with no test that
+   they agree.
+
+Patterns to look for in this repo:
+
+- **Query counts.** Switch off the query cache with `no_query_cache()` from
+  `ami/tests/fixtures/queries.py`, so that all tests do it the same way. Assert that a small case
+  and a large case cost the same number of queries. Do not pin an exact total: a total can contain
+  a known N+1 and make it look correct.
+- **Copied values.** Do not copy stylesheet values (z-index, opacity) or production constants into
+  a test. Import the constant, or test the behaviour that the value causes.
+- **Implementation details.** An `assertIs` on a cache object, a list of deferred fields, or exact
+  progress values such as `[0.33, 0.67, 1]` break on harmless changes. Assert the invariant, for
+  example "progress is saved outside the transaction".
+
+Two traps when you run test stacks in parallel to measure a PR:
+
+- `docker-compose.ci.yml` sets `container_name: ami_ci_nats`, so two stacks started with different
+  `-p` project names try to create the same container. In an override file for the second stack,
+  set `container_name: !reset null` on the `nats` service.
+- `docker compose run` can exit with status 0 when the stack does not start. Check the output for
+  "Ran N tests" (or pytest's "N passed") before you
+  trust a pass.
+
+Write the result as one table per PR, with the test, the verdict and a reason in 15 words or
+fewer. Add one line that the PR owner can act on. Do not remove tests until the PR owner agrees.
 
 ## Swallowed failures
 
