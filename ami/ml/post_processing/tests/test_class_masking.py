@@ -21,6 +21,7 @@ from django.test.utils import CaptureQueriesContext
 from ami.main.models import (
     Classification,
     Detection,
+    Identification,
     Occurrence,
     SourceImage,
     SourceImageCollection,
@@ -33,6 +34,7 @@ from ami.ml.models import Algorithm, AlgorithmCategoryMap, AlgorithmResult
 from ami.ml.models.algorithm import AlgorithmTaskType
 from ami.ml.post_processing.class_masking import ClassMaskingTask, make_classifications_filtered_by_taxa_list
 from ami.tests.fixtures.main import create_taxa, setup_test_project
+from ami.users.models import User
 from ami.utils.stats import softmax
 
 
@@ -570,13 +572,14 @@ class TestPostProcessingClassMasking(TestCase):
 
     # ----- changed-only occurrence count ----------------------------------
 
-    def test_occurrences_updated_counts_only_changed_determinations(self):
-        """``occurrences_updated`` counts only occurrences whose determination changed,
-        not every occurrence whose detection was touched.
+    def test_occurrences_updated_counts_changed_determinations_and_scores(self):
+        """``occurrences_updated`` counts occurrences whose determination or score
+        changed, not every occurrence whose detection was touched.
 
         occ1: original winner is index 2 (excluded) — masking flips determination to index 0.
-        occ2: original winner is index 0 (kept) — masking reassigns scores but determination stays index 0.
-        Only occ1 should count."""
+        occ2: original winner is index 0 (kept) — determination stays index 0, but its score rises.
+        occ3: like occ2, but pinned to a human identification, so nothing on it changes.
+        occ1 and occ2 count; occ3 does not."""
         taxa_list = TaxaList.objects.create(name="Changed-only count test")
         taxa_list.taxa.set(self.species_taxa[:2])  # excludes species_taxa[2] (index 2)
 
@@ -606,19 +609,72 @@ class TestPostProcessingClassMasking(TestCase):
         )
         occ2.save(update_determination=True)  # determination = species_taxa[0]
 
+        det3, occ3 = self._detection_with_occurrence()
+        clf3 = self._create_classification_with_logits(
+            det3, self.species_taxa[0], _softmax(logits_stays), logits_stays
+        )
+        identifier = User.objects.create_user(email="identifier@insectai.org")  # type: ignore[attr-defined]
+        Identification.objects.create(user=identifier, occurrence=occ3, taxon=self.species_taxa[0])
+        occ3.refresh_from_db()
+        pinned = (occ3.determination_id, occ3.determination_score)
+
         metrics = make_classifications_filtered_by_taxa_list(
-            classifications=Classification.objects.filter(pk__in=[clf1.pk, clf2.pk]),
+            classifications=Classification.objects.filter(pk__in=[clf1.pk, clf2.pk, clf3.pk]),
             taxa_list=taxa_list,
             algorithm=self.algorithm,
             new_algorithm=new_algorithm,
         )
 
-        self.assertEqual(metrics["classifications_masked"], 2, "Both classifications are modified by masking")
+        self.assertEqual(metrics["classifications_masked"], 3, "All three classifications are modified by masking")
         self.assertEqual(
             metrics["occurrences_updated"],
-            1,
-            "Only the occurrence whose determination changed (occ1) counts",
+            2,
+            "The taxon change (occ1) and the score-only change (occ2) count; the human-pinned occ3 does not",
         )
+        occ3.refresh_from_db()
+        self.assertEqual((occ3.determination_id, occ3.determination_score), pinned)
+
+    def test_rescored_unchanged_winner_keeps_the_occurrence_visible(self):
+        """When masking re-scores a classification without changing its winner, the
+        occurrence takes the new score, so a winner that rises above the project's
+        score threshold is no longer hidden by the stale lower score. See #1461."""
+        self.project.default_filters_score_threshold = 0.5
+        self.project.save()
+        taxa_list = TaxaList.objects.create(name="Visibility test")
+        taxa_list.taxa.set(self.species_taxa[:2])  # excludes index 2
+
+        new_algorithm = Algorithm.objects.create(
+            name="masked_visibility",
+            key="masked_visibility_test",
+            task_type=AlgorithmTaskType.CLASSIFICATION.value,
+            category_map=self.algorithm.category_map,
+        )
+
+        # Index 0 wins before and after masking. Its original probability is below the
+        # threshold (about 0.44); dropping the excluded index 2 and renormalising lifts
+        # it above (about 0.73).
+        logits = [1.0, 0.0, 0.9]
+        det, occ = self._detection_with_occurrence()
+        clf = self._create_classification_with_logits(det, self.species_taxa[0], _softmax(logits), logits)
+        occ.save(update_determination=True)
+        self.assertEqual(occ.determination, self.species_taxa[0])
+        self.assertLess(occ.determination_score, 0.5)
+        visible = Occurrence.objects.filter(pk=occ.pk).apply_default_filters(project=self.project, request=None)
+        self.assertFalse(visible.exists(), "Sanity: hidden by the threshold before masking")
+
+        make_classifications_filtered_by_taxa_list(
+            classifications=Classification.objects.filter(pk=clf.pk),
+            taxa_list=taxa_list,
+            algorithm=self.algorithm,
+            new_algorithm=new_algorithm,
+        )
+
+        masked = Classification.objects.get(detection=det, algorithm=new_algorithm, terminal=True)
+        self.assertGreater(masked.score, 0.5)
+        occ.refresh_from_db()
+        self.assertEqual(occ.determination, self.species_taxa[0], "Winner is unchanged")
+        self.assertAlmostEqual(occ.determination_score, masked.score)
+        self.assertTrue(visible.exists(), "The re-scored occurrence passes the default score filter")
 
     # ----- reweight toggle ------------------------------------------------
 

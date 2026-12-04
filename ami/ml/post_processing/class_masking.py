@@ -92,7 +92,7 @@ def make_classifications_filtered_by_taxa_list(
     ``on_setup`` is called once with the number of classifications in scope, before
     the first row is processed, so a long run reports what it found up front.
 
-    ``occurrences_updated`` counts only occurrences whose determination actually
+    ``occurrences_updated`` counts only occurrences whose determination or score
     changed (not just any occurrence touched), matching the size-filter convention.
 
     New classifications record ``job`` as the run that wrote them.
@@ -148,7 +148,7 @@ def make_classifications_filtered_by_taxa_list(
     classifications_to_demote: list[Classification] = []
     classifications_to_add: list[Classification] = []
     occurrences_to_update: set[Occurrence] = set()
-    # Tracks occurrences whose determination actually changed across all batches.
+    # Tracks occurrences whose determination or score changed across all batches.
     changed_occurrence_ids: set[int] = set()
 
     timestamp = timezone.now()
@@ -261,13 +261,13 @@ def make_classifications_filtered_by_taxa_list(
             if classifications_to_add:
                 Classification.objects.bulk_create(classifications_to_add)
             # Count an occurrence only when saving its new terminal classification
-            # actually changes the determination. Re-saving recomputes it in place,
-            # so an occurrence pinned to a human identification keeps its taxon
-            # and must not inflate the metric.
+            # changes its determination or its score. Re-scoring often keeps the
+            # winning taxon and only moves the score. An occurrence pinned to a human
+            # identification keeps both, so it does not inflate the metric.
             for occurrence in occurrences_to_update:
-                prev = occurrence.determination_id
+                prev = (occurrence.determination_id, occurrence.determination_score)
                 occurrence.save(update_determination=True)
-                if occurrence.pk is not None and occurrence.determination_id != prev:
+                if occurrence.pk is not None and (occurrence.determination_id, occurrence.determination_score) != prev:
                     changed_occurrence_ids.add(occurrence.pk)
             results.finish_batch(occurrences_to_update)
 
