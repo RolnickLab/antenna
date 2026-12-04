@@ -34,6 +34,12 @@ const REST_BADGE_Z = LABEL_Z + MAX_GHOST_BOXES + 2
 export const REST_LABEL_OFFSET = SELECTED_RING_OUTSET + LABEL_GAP
 // A far frame's box fades a long way, but its label stays readable over a busy image.
 export const LABEL_MIN_OPACITY = 0.85
+// On-screen stroke widths. The trail sits inside the zoom transform, so each width is
+// divided by the zoom; SVG strokes, unlike CSS borders, are not rounded up to 1px.
+const GHOST_STROKE = 1.5
+const GHOST_DASH = [4, 3]
+const LINE_STROKE = 1.5
+const LINE_SHADOW_STROKE = 4
 // A long rest lists this many times around the one on screen, then how many more there are.
 const MAX_REST_TIMES = 24
 
@@ -201,7 +207,7 @@ export const CaptureGhostTrail = ({
   onSelectFrame: (captureId: string) => void
   showCrops?: boolean
   trail: Trail
-  /** The capture's zoom factor. Labels are scaled by its inverse to keep one on-screen size. */
+  /** The capture's zoom factor. Labels and strokes are divided by it to keep one on-screen size. */
   zoom?: number
 }) => {
   const [hovered, setHovered] = useState<string>()
@@ -298,7 +304,6 @@ export const CaptureGhostTrail = ({
                     onMouseEnter={() => setHovered(ghost.id)}
                     onMouseLeave={() => leave(ghost.id)}
                     style={{
-                      borderColor: GHOST_COLOR,
                       height: `${ghost.height}%`,
                       left: `${ghost.x}%`,
                       opacity,
@@ -315,6 +320,20 @@ export const CaptureGhostTrail = ({
                         src={frame.cropUrl}
                       />
                     ) : null}
+                    {/* The button clips the outer half of the stroke, so it is drawn
+                        twice as wide as the line that shows. */}
+                    <svg aria-hidden className={styles.ghostStroke}>
+                      <rect
+                        fill="none"
+                        height="100%"
+                        stroke={GHOST_COLOR}
+                        strokeDasharray={GHOST_DASH.map(
+                          (length) => length / zoom
+                        ).join(' ')}
+                        strokeWidth={(GHOST_STROKE * 2) / zoom}
+                        width="100%"
+                      />
+                    </svg>
                   </button>
                 </Tooltip.Trigger>
                 <Tooltip.Portal>
@@ -366,7 +385,7 @@ export const CaptureGhostTrail = ({
           strokeLinecap="round"
           strokeLinejoin="round"
           strokeOpacity={0.4}
-          strokeWidth={4}
+          strokeWidth={LINE_SHADOW_STROKE / zoom}
           vectorEffect="non-scaling-stroke"
         />
         <polyline
@@ -375,7 +394,7 @@ export const CaptureGhostTrail = ({
           stroke="#FFFFFF"
           strokeLinecap="round"
           strokeLinejoin="round"
-          strokeWidth={1.5}
+          strokeWidth={LINE_STROKE / zoom}
           vectorEffect="non-scaling-stroke"
         />
       </svg>
