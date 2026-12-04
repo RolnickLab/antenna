@@ -11,7 +11,12 @@ import { getFormatedTimeString } from 'utils/date/getFormatedTimeString/getForma
 import { STRING, translate } from 'utils/language'
 import styles from './capture.module.scss'
 import { getGhostFrame } from './ghost-frame'
-import { getLabelRect, placeLabels } from './ghost-labels'
+import {
+  getLabelRect,
+  LABEL_GAP,
+  placeLabels,
+  SELECTED_RING_OUTSET,
+} from './ghost-labels'
 import { Ghost, GHOST_COLOR, MAX_GHOST_BOXES, Rest, Trail } from './ghost-trail'
 import { PANEL_LAYER } from './panel-layer'
 import { getOffsetLabel } from './time-offset'
@@ -20,7 +25,15 @@ import { getOffsetLabel } from './time-offset'
 // is how one is picked out of a stack. It stays under the live boxes all the same.
 const HOVERED_GHOST_Z = MAX_GHOST_BOXES + 1
 const HOVERED_GHOST_OPACITY = 1
-const REST_BADGE_Z = MAX_GHOST_BOXES + 2
+// Labels sit above the live boxes (`.detections`, z-index 30 in capture.module.scss), so
+// a neighbouring box never covers them. Only the rest badge takes the pointer; the
+// gap labels let clicks through to the boxes under them.
+export const LABEL_Z = 40
+const REST_BADGE_Z = LABEL_Z + MAX_GHOST_BOXES + 2
+// The rest badge sits under the selected box, so it starts below that box's rings.
+export const REST_LABEL_OFFSET = SELECTED_RING_OUTSET + LABEL_GAP
+// A far frame's box fades a long way, but its label stays readable over a busy image.
+export const LABEL_MIN_OPACITY = 0.85
 // A long rest lists this many times around the one on screen, then how many more there are.
 const MAX_REST_TIMES = 24
 
@@ -121,6 +134,9 @@ const RestBadge = ({ rest, summary }: { rest: Rest; summary: string }) => {
               left: `${rest.x + rest.width / 2}%`,
               top: `${rest.y + rest.height}%`,
               zIndex: REST_BADGE_Z,
+              ...({
+                '--label-offset': `${REST_LABEL_OFFSET}px`,
+              } as CSSProperties),
             }}
             type="button"
           >
@@ -233,7 +249,15 @@ export const CaptureGhostTrail = ({
       })
     const blocked =
       trail.rest && restSummaryText
-        ? [getLabelRect(trail.rest, restSummaryText, size, zoom)]
+        ? [
+            getLabelRect(
+              trail.rest,
+              restSummaryText,
+              size,
+              zoom,
+              REST_LABEL_OFFSET
+            ),
+          ]
         : []
 
     return placeLabels(candidates, blocked)
@@ -241,11 +265,7 @@ export const CaptureGhostTrail = ({
 
   return (
     <>
-      <div
-        className={styles.ghostFrames}
-        ref={layerRef}
-        style={{ '--label-scale': 1 / zoom } as CSSProperties}
-      >
+      <div className={styles.ghostFrames} ref={layerRef}>
         {trail.rest && restSummaryText ? (
           <RestBadge rest={trail.rest} summary={restSummaryText} />
         ) : null}
@@ -322,9 +342,9 @@ export const CaptureGhostTrail = ({
                   className={styles.ghostGap}
                   style={{
                     left: `${ghost.x + ghost.width / 2}%`,
-                    opacity,
+                    opacity: Math.max(opacity, LABEL_MIN_OPACITY),
                     top: `${ghost.y + ghost.height}%`,
-                    zIndex,
+                    zIndex: LABEL_Z + zIndex,
                   }}
                 >
                   {gap}

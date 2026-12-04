@@ -2,7 +2,11 @@ import { act, fireEvent, render, screen } from '@testing-library/react'
 import { CaptureDetection } from 'data-services/models/capture'
 import { MemoryRouter } from 'react-router-dom'
 import { CaptureDetections } from './capture'
-import { CaptureGhostTrail } from './capture-ghost-trail'
+import {
+  CaptureGhostTrail,
+  LABEL_MIN_OPACITY,
+  REST_LABEL_OFFSET,
+} from './capture-ghost-trail'
 import { buildTrail } from './ghost-trail'
 
 // The detail dialog pulls in the whole occurrence page, which these tests never open.
@@ -20,6 +24,9 @@ class ResizeObserverStub {
   unobserve() {}
   disconnect() {}
 }
+
+// The z-index of the live boxes' layer, .detections in capture.module.scss.
+const LIVE_BOXES_Z = 30
 
 const STYLE = { height: '10%', left: '10%', top: '10%', width: '10%' }
 
@@ -113,25 +120,72 @@ describe('detection panels on a capture', () => {
   })
 })
 
-describe('path labels at a zoom', () => {
-  test('are scaled by the inverse of the zoom, so they keep one on-screen size', () => {
-    const path = [0, 1, 2].map((index) => ({
-      bbox: [10 + index * 40, 10, 40 + index * 40, 40],
-      captureHeight: 200,
-      captureId: `c${index}`,
-      captureWidth: 300,
-      detectionId: `d${index}`,
-      timestamp: new Date(2026, 8, 1, 22, index),
-    }))
-    const { container } = render(
+describe('path labels', () => {
+  // Frames 1 to 3 sit in one spot around the capture on screen, so they fold into one
+  // box with a summary badge. Frames 0 and 4 are drawn as faded boxes with a time label.
+  const BOXES = [
+    [10, 10, 40, 40],
+    [100, 10, 130, 40],
+    [100, 10, 130, 40],
+    [100, 10, 130, 40],
+    [200, 10, 230, 40],
+  ]
+  const path = BOXES.map((bbox, index) => ({
+    bbox,
+    captureHeight: 200,
+    captureId: `c${index}`,
+    captureWidth: 300,
+    detectionId: `d${index}`,
+    timestamp: new Date(2026, 8, 1, 22, index),
+  }))
+
+  const renderTrail = () =>
+    render(
       <CaptureGhostTrail
         onSelectFrame={jest.fn()}
-        trail={buildTrail(path, 'c1')}
+        trail={buildTrail(path, 'c2', path[2].timestamp)}
         zoom={4}
       />
     )
-    const layer = container.firstElementChild as HTMLElement
 
-    expect(layer.style.getPropertyValue('--label-scale')).toBe('0.25')
+  test('the summary badge sits above the live boxes and starts below the selected ring', () => {
+    renderTrail()
+    const badge = screen.getByText(/3 detections/)
+
+    expect(Number(badge.style.zIndex)).toBeGreaterThan(LIVE_BOXES_Z)
+    expect(badge.style.getPropertyValue('--label-offset')).toBe(
+      `${REST_LABEL_OFFSET}px`
+    )
+  })
+
+  test('a time label sits above the live boxes and stays readable on a faded box', () => {
+    // Give the layer a size, so the labels have room and are placed without a hover.
+    const restore = [
+      ['clientWidth', 900],
+      ['clientHeight', 600],
+    ].map(([key, value]) => {
+      const original = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        key
+      )
+      Object.defineProperty(HTMLElement.prototype, key, {
+        configurable: true,
+        get: () => value,
+      })
+      return () =>
+        original && Object.defineProperty(HTMLElement.prototype, key, original)
+    })
+
+    try {
+      renderTrail()
+      const label = screen.getByText('+2 min')
+
+      expect(Number(label.style.zIndex)).toBeGreaterThan(LIVE_BOXES_Z)
+      expect(Number(label.style.opacity)).toBeGreaterThanOrEqual(
+        LABEL_MIN_OPACITY
+      )
+    } finally {
+      restore.forEach((undo) => undo())
+    }
   })
 })

@@ -36,10 +36,11 @@
 // button, which clips its contents to hold the crop and is often narrower than this text.
 .ghostGap {
   position: absolute;
-  // The layer sets --label-scale to the inverse of the zoom, so a label keeps one
-  // on-screen size instead of growing over the image. Scaling from the anchor point
-  // keeps it centred under its box.
-  transform: scale(var(--label-scale, 1)) translate(-50%, 3px);
+  // The capture sets --inverse-zoom, so a label keeps one on-screen size instead of
+  // growing over the image. Scaling from the anchor point keeps it centred under its
+  // box. --label-offset is the on-screen gap below the box (see ghost-labels.ts).
+  transform: scale(var(--inverse-zoom, 1))
+    translate(-50%, var(--label-offset, 3px));
   transform-origin: 0 0;
   padding: 0 4px;
   border-radius: 3px;
@@ -62,6 +63,10 @@
     outline-offset: 1px;
   }
 }
+
+// Outline and ring widths are on-screen sizes: each is divided by the zoom, so a ring
+// stays thin at high zoom instead of covering the image and the label under it.
+$inverse-zoom: var(--inverse-zoom, 1);
 
 .ghostFrame {
   position: absolute;
@@ -107,7 +112,7 @@
   padding: 0;
   border: 0;
   background: none;
-  outline: 2px solid var(--color-success);
+  outline: calc(2px * #{$inverse-zoom}) solid var(--color-success);
   border-radius: 2px;
 
   &.warning {
@@ -119,24 +124,20 @@
   }
 
   &.filtered {
-    outline: 2px solid var(--color-neutral-500);
+    outline: calc(2px * #{$inverse-zoom}) solid var(--color-neutral-500);
   }
 
   // A selected box keeps the colour of its confidence score. A white ring between the
   // box and its outline sets it apart from the others, and a thin dark ring outside the
-  // outline keeps it visible on light backgrounds, such as a white sheet.
+  // outline keeps it visible on light backgrounds, such as a white sheet. The 7px dark
+  // ring is SELECTED_RING_OUTSET in ghost-labels.ts; change both together.
   &.active {
-    outline-width: 3px;
-    outline-offset: 2px;
-    box-shadow: 0 0 0 2px var(--color-generic-white),
-      0 0 0 7px var(--color-generic-black),
-      0 0 12px 8px
+    outline-width: calc(3px * #{$inverse-zoom});
+    outline-offset: calc(2px * #{$inverse-zoom});
+    box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--color-generic-white),
+      0 0 0 calc(7px * #{$inverse-zoom}) var(--color-generic-black),
+      0 0 calc(12px * #{$inverse-zoom}) calc(8px * #{$inverse-zoom})
         color-mix(in srgb, var(--color-generic-white) 45%, transparent);
-  }
-
-  &.extended {
-    box-shadow: 0 0 8px 2px
-      color-mix(in srgb, var(--color-secondary-400) 80%, transparent);
   }
 
   &.clickable {
@@ -147,8 +148,8 @@
 
   // The same ring as a path ghost frame, so focus reads the same over the capture.
   &:focus-visible {
-    outline: 2px solid var(--color-secondary-400);
-    outline-offset: 1px;
+    outline: calc(2px * #{$inverse-zoom}) solid var(--color-secondary-400);
+    outline-offset: calc(1px * #{$inverse-zoom});
   }
 }
 

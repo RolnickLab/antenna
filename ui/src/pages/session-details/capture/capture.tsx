@@ -10,7 +10,14 @@ import {
   OccurrenceDetails,
   TABS,
 } from 'pages/occurrence-details/occurrence-details'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  CSSProperties,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   ReactZoomPanPinchRef,
   TransformComponent,
@@ -253,6 +260,9 @@ export const Capture = ({
             className={classNames(styles.details, {
               [styles.showOverlay]: showDetections && detections.length,
             })}
+            // Box outlines and path labels divide their sizes by the zoom, so they keep
+            // one on-screen size instead of growing over the image.
+            style={{ '--inverse-zoom': 1 / scale } as CSSProperties}
           >
             {renderOverlay ? <CaptureOverlay boxStyles={boxStyles} /> : null}
             {trail ? (
