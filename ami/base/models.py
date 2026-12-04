@@ -40,6 +40,21 @@ def has_many_to_many_project_relation(model: type[models.Model]) -> bool:
 
 
 class BaseQuerySet(QuerySet):
+    def without_large_fields(self, *relations: str) -> QuerySet:
+        """Skip loading the large columns that list and nested API responses never show.
+
+        Each model names these columns in its ``large_fields`` attribute. They are deferred on
+        this queryset's model and on each named ``select_related`` relation, for example
+        ``"applied_to"``. Endpoints that return these columns must not use this.
+        """
+        fields = list(getattr(self.model, "large_fields", ()))
+        for relation in relations:
+            model = self.model
+            for part in relation.split("__"):
+                model = model._meta.get_field(part).related_model
+            fields += [f"{relation}__{field}" for field in getattr(model, "large_fields", ())]
+        return self.defer(*fields)
+
     def visible_for_user(self, user: User | AnonymousUser) -> QuerySet:
         """
         Filter queryset to include only objects whose related draft projects
@@ -94,6 +109,10 @@ class BaseModel(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     objects = BaseQuerySet.as_manager()
+
+    # Columns too large to load where responses never show them, such as per-row arrays and
+    # vectors. Querysets skip them with `.without_large_fields()`.
+    large_fields: tuple[str, ...] = ()
 
     @classmethod
     def get_project_accessor(cls) -> str | None:

@@ -37,11 +37,7 @@ from ami.main.api.occurrence_history.timeline import occurrence_timeline
 from ami.main.api.schemas import limit_doc_param, project_id_doc_param
 from ami.main.api.serializers import TagSerializer
 from ami.main.models_future.identifications import create_identifications_batch, resolve_occurrences
-from ami.main.models_future.occurrences import (
-    defer_unserialized_fields,
-    model_agreement_for_project,
-    top_identifiers_for_project,
-)
+from ami.main.models_future.occurrences import model_agreement_for_project, top_identifiers_for_project
 from ami.ml.models.algorithm import Algorithm
 from ami.ml.serializers import AlgorithmSerializer
 from ami.utils.fields import url_boolean_param
@@ -803,7 +799,8 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
         score = get_default_classification_threshold(project, self.request)
 
         prefetch_queryset = (
-            defer_unserialized_fields(Detection.objects.valid())
+            Detection.objects.valid()
+            .without_large_fields()
             .annotate(
                 # Store whether this occurrence should be included based on default filters
                 occurrence_meets_criteria=models.Case(
