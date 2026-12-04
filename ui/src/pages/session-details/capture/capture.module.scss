@@ -58,9 +58,13 @@
   cursor: default;
   pointer-events: auto;
 
+  // The badge is already scaled by the inverse of the zoom (see .ghostGap), so this
+  // ring is in on-screen pixels as written. Dark, then the focus colour, so the ring
+  // reads apart from the badge's own dark background.
   &:focus-visible {
-    outline: 2px solid var(--color-secondary-400);
-    outline-offset: 1px;
+    outline: none;
+    box-shadow: 0 0 0 1px var(--color-generic-black),
+      0 0 0 3px var(--color-secondary-400);
   }
 }
 
@@ -80,9 +84,10 @@ $inverse-zoom: var(--inverse-zoom, 1);
   pointer-events: auto;
   transition: opacity 150ms ease-out;
 
+  // A box-shadow rather than an outline, so the focus ring stays thin at high zoom.
   &:focus-visible {
-    outline: 2px solid var(--color-secondary-400);
-    outline-offset: 1px;
+    outline: none;
+    box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--color-secondary-400);
   }
 
   img {
