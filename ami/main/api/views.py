@@ -39,7 +39,6 @@ from ami.main.api.serializers import TagSerializer
 from ami.main.models_future.identifications import create_identifications_batch, resolve_occurrences
 from ami.main.models_future.occurrences import (
     DETECTION_TRACK_ORDER,
-    defer_unserialized_fields,
     model_agreement_for_project,
     occurrence_track,
     prefetch_frame_classifications,
@@ -85,7 +84,6 @@ from .serializers import (
     DeploymentListSerializer,
     DeploymentSerializer,
     DetectionListSerializer,
-    DetectionNestedSerializer,
     DetectionSerializer,
     DeviceReferenceSerializer,
     DeviceSerializer,
@@ -96,6 +94,7 @@ from .serializers import (
     IdentificationSerializer,
     ModelAgreementSerializer,
     OccurrenceDetailSerializer,
+    OccurrenceDetectionPageSerializer,
     OccurrenceListSerializer,
     OccurrenceSerializer,
     OccurrenceTrackItemSerializer,
@@ -1220,7 +1219,7 @@ class DetectionViewSet(DefaultViewSet, ProjectMixin):
         Return different serializers for list and detail views.
         """
         if self._occurrence_frames():
-            return DetectionNestedSerializer
+            return OccurrenceDetectionPageSerializer
         if self.action == "list":
             return DetectionListSerializer
         else:
@@ -1234,7 +1233,12 @@ class DetectionViewSet(DefaultViewSet, ProjectMixin):
         if project:
             qs = qs.filter(source_image__project=project)
         if self._occurrence_frames():
-            qs = defer_unserialized_fields(qs.prefetch_related(prefetch_frame_classifications()))
+            # The capture's URL reads its deployment's data source.
+            qs = (
+                qs.select_related("source_image__deployment__data_source")
+                .prefetch_related(prefetch_frame_classifications())
+                .without_large_fields()
+            )
             if not self.request.query_params.get("ordering"):
                 qs = qs.order_by(*DETECTION_TRACK_ORDER)
         return qs

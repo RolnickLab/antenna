@@ -1291,6 +1291,20 @@ class DetectionNestedSerializer(DefaultSerializer):
         ]
 
 
+class OccurrenceDetectionPageCaptureSerializer(NoObjectPermissionsMixin, DetectionCaptureNestedSerializer):
+    pass
+
+
+class OccurrenceDetectionPageSerializer(NoObjectPermissionsMixin, DetectionNestedSerializer):
+    """A detection on a page of one occurrence's detections, in the shape the occurrence detail can nest.
+
+    Neither the detection nor its capture looks up per-object permissions, which cost several queries
+    per detection and which no client of these pages reads; ``user_permissions`` is empty.
+    """
+
+    capture = OccurrenceDetectionPageCaptureSerializer(read_only=True, source="source_image")
+
+
 class DetectionListSerializer(DefaultSerializer):
     class Meta:
         model = Detection

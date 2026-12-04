@@ -73,31 +73,6 @@ def lca_rank_between(a: TaxonTuple, b: TaxonTuple) -> TaxonRank | None:
     return deepest
 
 
-# Large per-row columns that nested API responses never show, keyed by model name. Long tracks
-# hold thousands of detections and classifications, so loading these costs seconds.
-_UNSERIALIZED_FIELDS: dict[str, tuple[str, ...]] = {
-    "classification": ("logits", "scores"),
-    "detection": ("similarity_vector",),
-}
-
-
-def defer_unserialized_fields(qs: QuerySet, *relations: str) -> QuerySet:
-    """Skip loading the large columns that nested API responses never show.
-
-    The per-class ``logits`` and ``scores`` arrays of a classification and the
-    ``similarity_vector`` of a detection are deferred on the queryset's own model and on
-    each named ``select_related`` relation, for example ``"applied_to"``. Endpoints that do
-    return these columns, such as the full classification detail, must not use this.
-    """
-    fields = list(_UNSERIALIZED_FIELDS.get(qs.model._meta.model_name, ()))
-    for relation in relations:
-        model = qs.model
-        for part in relation.split("__"):
-            model = model._meta.get_field(part).related_model
-        fields += [f"{relation}__{field}" for field in _UNSERIALIZED_FIELDS.get(model._meta.model_name, ())]
-    return qs.defer(*fields)
-
-
 def _detections_prefetch(*, ordering: tuple[str, ...], with_source_image: bool) -> Prefetch:
     # We need to do a function level import here to avoid a circular import,
     # since ami.main.models imports this module.
@@ -241,9 +216,9 @@ def prefetch_frame_classifications() -> Prefetch:
 
     return Prefetch(
         "classifications",
-        queryset=defer_unserialized_fields(
-            Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm"), "applied_to"
-        ),
+        queryset=Classification.objects.select_related(
+            "taxon", "algorithm", "applied_to__algorithm"
+        ).without_large_fields("applied_to"),
     )
 
 
@@ -261,7 +236,7 @@ def best_prediction(occurrence_id: int) -> Classification | None:
         .filter(score=models.F("top_of_algorithm"))
         .select_related("taxon", "algorithm", "applied_to__algorithm")
     )
-    return defer_unserialized_fields(candidates, "applied_to").order_by(*BEST_MACHINE_PREDICTION_ORDER).first()
+    return candidates.without_large_fields("applied_to").order_by(*BEST_MACHINE_PREDICTION_ORDER).first()
 
 
 def detection_image_urls(occurrence_id: int, limit: int | None) -> list[str]:
