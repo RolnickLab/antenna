@@ -1,6 +1,7 @@
 """API responses resolve the caller's permissions once per project per request, not once per object. See #1430."""
 
 import datetime
+from unittest import mock
 
 from django.contrib.auth.models import AnonymousUser
 from django.db import connection
@@ -9,24 +10,26 @@ from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIRequestFactory, APITestCase
 
 from ami.base.permissions import get_permission_checker, request_has_role
-from ami.jobs.models import Job
+from ami.jobs.models import Job, MLJob
 from ami.main.api.serializers import MinimalEventNestedSerializer
 from ami.main.models import Detection, Identification, Occurrence, Project, SourceImageCollection, Taxon
 from ami.ml.serializers import MinimalCategoryMapNestedSerializer
 from ami.tests.fixtures.main import create_captures, create_occurrences, create_taxa, setup_test_project
 from ami.tests.fixtures.queries import no_query_cache
 from ami.users.models import User
-from ami.users.roles import BasicMember, ProjectManager
+from ami.users.roles import BasicMember, Identifier, ProjectManager
 
 PERMISSION_TABLES = ("guardian_", "auth_permission", "auth_group", 'from "main_project"')
 
 
-def build_project(rows: int, member: User, manager: User) -> Project:
+def build_project(rows: int, member: User, manager: User, identifier: User | None = None) -> Project:
     """A project with `rows` captures, occurrences (each with one identification by each member),
     capture sets and jobs, plus one plain member and one project manager."""
     project, deployment = setup_test_project(reuse=False)
     project.members.add(member)
     ProjectManager.assign_user(manager, project)
+    if identifier:
+        Identifier.assign_user(identifier, project)
     create_taxa(project)
     create_captures(deployment, num_nights=rows, images_per_night=1)
     create_occurrences(deployment, num=rows, taxon=Taxon.objects.get(name="Vanessa cardui"))
@@ -36,6 +39,8 @@ def build_project(rows: int, member: User, manager: User) -> Project:
     for i in range(rows):
         SourceImageCollection.objects.create(project=project, name=f"Capture set {i}", method="random")
         Job.objects.create(project=project, name=f"Job {i}")
+    # An ML job, so the job-type-specific custom permissions are exercised too.
+    Job.objects.create(project=project, name="ML job", job_type_key=MLJob.key)
     return project
 
 
@@ -44,6 +49,7 @@ class ListPermissionsTestBase(APITestCase):
     def setUpTestData(cls):
         cls.member = User.objects.create_user(email="list-perms-member@insectai.org")
         cls.manager = User.objects.create_user(email="list-perms-manager@insectai.org")
+        cls.identifier = User.objects.create_user(email="list-perms-identifier@insectai.org")
         cls.outsider = User.objects.create_user(email="list-perms-outsider@insectai.org")
         cls.superuser = User.objects.create_superuser(email="list-perms-super@insectai.org", password="unused")
 
@@ -92,6 +98,22 @@ class ListPermissionQueryCountTests(ListPermissionsTestBase):
             q for q in ctx.captured_queries if any(table in q["sql"].lower() for table in PERMISSION_TABLES)
         ]
         return len(ctx.captured_queries), len(permission_queries), len(response.json()["results"])
+
+    def test_api_responses_never_fall_back_to_a_fresh_checker(self):
+        """A serializer that forgets to pass the request's checker goes back to one lookup per object."""
+        urls = [url.format(self.large.pk) for url, _ in self.ENDPOINTS.values()]
+        urls += ["/api/v2/projects/", f"/api/v2/taxa/lists/?project_id={self.large.pk}"]
+        urls.append(f"/api/v2/occurrences/{Occurrence.objects.filter(project=self.large).first().pk}/")
+        for user in (self.member, self.superuser, None):
+            self.client.force_authenticate(user)
+            for url in urls:
+                with self.subTest(url=url, user=user), mock.patch(
+                    "ami.base.models.fallback_permission_checker", side_effect=AssertionError("no request checker")
+                ), mock.patch(
+                    "ami.base.permissions.fallback_permission_checker",
+                    side_effect=AssertionError("no request checker"),
+                ):
+                    self.assertEqual(self.client.get(url).status_code, 200)
 
     def test_list_endpoints_do_not_look_up_permissions_per_row(self):
         for name, (url, expected) in self.ENDPOINTS.items():
@@ -156,7 +178,7 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
-        cls.project = build_project(2, cls.member, cls.manager)
+        cls.project = build_project(2, cls.member, cls.manager, cls.identifier)
         other_manager = User.objects.create_user(email="list-perms-other-manager@insectai.org")
         cls.other_project = build_project(1, cls.outsider, other_manager)
 
@@ -165,6 +187,7 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
             "anonymous": None,
             "non-member": self.outsider,
             "member": self.member,
+            "identifier": self.identifier,
             "manager": self.manager,
             "superuser": self.superuser,
         }
@@ -185,6 +208,7 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
                 "anonymous": set(),
                 "non-member": set(),
                 "member": {"star", "run_single_image_ml_job"},
+                "identifier": {"star", "run_single_image_ml_job"},
                 "manager": manager_perms,
                 "superuser": manager_perms,
             },
@@ -198,22 +222,31 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
                 "anonymous": set(),
                 "non-member": set(),
                 "member": set(),
+                "identifier": set(),
                 "manager": manager_perms,
                 "superuser": manager_perms,
             },
         )
 
     def test_jobs(self):
-        self.assert_row_permissions(
-            "/api/v2/jobs/?project_id={}",
-            {
-                "anonymous": set(),
-                "non-member": set(),
-                "member": set(),
-                "manager": {"update"},
-                "superuser": {"delete", "update"},
-            },
-        )
+        """Jobs of the default type report CRUD actions only; ML jobs add their job-type actions."""
+        member_ml = {"run_single_image"}
+        manager_ml = {"update", "run", "run_single_image"}
+        superuser_ml = {"delete", "update", "run", "run_single_image"}
+        expected = {
+            "anonymous": (set(), set()),
+            "non-member": (set(), set()),
+            "member": (set(), member_ml),
+            "identifier": (set(), member_ml),
+            "manager": ({"update"}, manager_ml),
+            "superuser": ({"delete", "update"}, superuser_ml),
+        }
+        for role, user in self.roles().items():
+            with self.subTest(role=role):
+                rows = self.get_as(user, f"/api/v2/jobs/?project_id={self.project.pk}")["results"]
+                by_type = {(row["job_type"]["key"], frozenset(row["user_permissions"])) for row in rows}
+                default_perms, ml_perms = expected[role]
+                self.assertEqual(by_type, {("unknown", frozenset(default_perms)), (MLJob.key, frozenset(ml_perms))})
 
     def test_events(self):
         self.assert_row_permissions(
@@ -222,6 +255,7 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
                 "anonymous": set(),
                 "non-member": set(),
                 "member": set(),
+                "identifier": set(),
                 "manager": set(),
                 "superuser": {"delete", "update"},
             },
@@ -231,7 +265,14 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
         url = "/api/v2/occurrences/?project_id={}"
         self.assert_row_permissions(
             url,
-            {"anonymous": set(), "non-member": set(), "member": set(), "manager": {"update"}, "superuser": {"update"}},
+            {
+                "anonymous": set(),
+                "non-member": set(),
+                "member": set(),
+                "identifier": {"update"},
+                "manager": {"update"},
+                "superuser": {"update"},
+            },
         )
         # Only the author or a project manager may delete an identification.
         for role, user in self.roles().items():
@@ -248,6 +289,7 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
             "anonymous": set(),
             "non-member": set(),
             "member": set(),
+            "identifier": set(),
             "manager": {"delete", "update"},
             "superuser": {"add", "change", "delete", "update"},
         }
@@ -292,6 +334,18 @@ class PermissionCheckerScopeTests(TestCase):
         BasicMember.assign_user(user, project)
         self.assertNotIn(update, get_permission_checker(request).get_perms(project))
         self.assertFalse(request_has_role(request, ProjectManager, project))
+
+    def test_permission_change_drops_cached_answers_again_on_commit(self):
+        """A request that read the old rows while the change was uncommitted must not keep them."""
+        from ami.base import permissions
+
+        before = permissions._permissions_generation
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            permissions.mark_permissions_changed()
+        self.assertEqual(permissions._permissions_generation, before + 1)
+        for callback in callbacks:
+            callback()
+        self.assertEqual(permissions._permissions_generation, before + 2)
 
     def test_minimal_nested_references_need_no_queries(self):
         """A minimal nested reference is a placeholder built from an id, so it has no project to look up."""

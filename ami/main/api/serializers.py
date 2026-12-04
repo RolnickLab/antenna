@@ -810,11 +810,9 @@ class TaxaListSerializer(DefaultSerializer):
             self._active_project = get_active_project(request=request)
         project = self._active_project
 
-        project_perms = None
-        if project and not request.user.is_superuser:
-            project_perms = set(get_permission_checker(request).get_perms(project))
-
-        return add_m2m_object_permissions(request.user, instance, project, instance_data, project_perms=project_perms)
+        return add_m2m_object_permissions(
+            request.user, instance, project, instance_data, checker=get_permission_checker(request)
+        )
 
     def get_projects(self, obj):
         """

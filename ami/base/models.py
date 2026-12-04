@@ -1,3 +1,5 @@
+import logging
+
 from django.contrib.auth.models import AbstractUser, AnonymousUser
 from django.db import models
 from django.db.models import Q, QuerySet
@@ -5,6 +7,20 @@ from guardian.core import ObjectPermissionChecker
 
 import ami.tasks
 from ami.users.models import User
+
+logger = logging.getLogger(__name__)
+
+
+def fallback_permission_checker(user) -> ObjectPermissionChecker:
+    """
+    A fresh checker for callers that pass none, such as Celery tasks and management commands.
+
+    API serializers must pass the request's checker (ami.base.permissions.get_permission_checker),
+    or every object looks up its project's permissions again; a test fails if a list endpoint
+    reaches this. See #1430.
+    """
+    logger.debug("Permission lookup without a request checker for %s", user)
+    return ObjectPermissionChecker(user)
 
 
 def has_one_to_many_project_relation(model: type[models.Model]) -> bool:
@@ -132,23 +148,33 @@ class BaseModel(models.Model):
 
         return getattr(cls, "project_accessor", None)
 
+    def _follow_project_accessor(self, include_last: bool):
+        """
+        Walk the project accessor from this instance, shared by get_project and get_project_pk.
+
+        Returns (object reached, last accessor part), or None when there is no single project.
+        With include_last=False the walk stops before the last part, on the object that holds the
+        project foreign key.
+        """
+        accessor = self.get_project_accessor()
+        if accessor == "projects" or accessor is None:
+            return None
+        *path, last = accessor.split("__")
+        obj = self
+        for part in (path + [last]) if include_last else path:
+            obj = getattr(obj, part, None)
+            if obj is None:
+                return None
+        return obj, last
+
     def get_project(self):
         """Dynamically get the related project using the project_accessor."""
         from ami.main.models import Project
 
         if isinstance(self, Project):
             return self
-
-        accessor = self.get_project_accessor()
-        if accessor == "projects" or accessor is None:
-            return None
-
-        project = self
-        for part in accessor.split("__"):
-            project = getattr(project, part, None)
-            if project is None:
-                break
-        return project
+        reached = self._follow_project_accessor(include_last=True)
+        return reached[0] if reached else None
 
     def get_project_pk(self) -> int | None:
         """
@@ -162,18 +188,11 @@ class BaseModel(models.Model):
 
         if isinstance(self, Project):
             return self.pk
-
-        accessor = self.get_project_accessor()
-        if accessor == "projects" or accessor is None:
+        reached = self._follow_project_accessor(include_last=False)
+        if reached is None:
             return None
-
-        *path, last = accessor.split("__")
-        obj = self
-        for part in path:
-            obj = getattr(obj, part, None)
-            if obj is None:
-                return None
-        return getattr(obj, obj._meta.get_field(last).attname)
+        holder, last = reached
+        return getattr(holder, holder._meta.get_field(last).attname)
 
     def get_user_project_perms(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
         """
@@ -188,7 +207,7 @@ class BaseModel(models.Model):
         if project_pk is None:
             return []
         if checker is None:
-            checker = ObjectPermissionChecker(user)
+            checker = fallback_permission_checker(user)
         # The checker keys its cache on the content type and pk only, so an unsaved
         # placeholder resolves the same permissions as the loaded project.
         return checker.get_perms(Project(pk=project_pk))
