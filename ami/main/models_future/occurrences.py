@@ -200,9 +200,10 @@ def detection_image_urls_from_prefetch(occurrence: Occurrence, limit: int | None
 # answer what the detail still shows, and serve the detections separately, one page at a time
 # or as a lean track. They follow the rules of the prefetch helpers above.
 
-# The order of an occurrence's detections wherever they are paged or drawn as a path: capture
-# time, then id. Postgres sorts a missing timestamp last.
-DETECTION_TRACK_ORDER = ("timestamp", "pk")
+# The order of an occurrence's detections wherever they are paged or drawn as a path: the capture's
+# time, then id. A detection keeps its own copy of the time, filled only when empty, so the capture is
+# the source. Postgres sorts a missing time last.
+DETECTION_TRACK_ORDER = ("source_image__timestamp", "pk")
 
 
 def prefetch_frame_classifications() -> Prefetch:
@@ -266,12 +267,21 @@ def occurrence_track(occurrence_id: int) -> list[dict]:
         Detection.objects.valid()
         .filter(occurrence_id=occurrence_id)
         .order_by(*DETECTION_TRACK_ORDER)
-        .values("id", "timestamp", "bbox", "path", "source_image_id", "source_image__width", "source_image__height")
+        .values(
+            "id",
+            "bbox",
+            "path",
+            "source_image_id",
+            "source_image__timestamp",
+            "source_image__width",
+            "source_image__height",
+        )
     )
     return [
         {
             "id": row["id"],
-            "timestamp": row["timestamp"],
+            # The capture's time, which orders the track.
+            "timestamp": row["source_image__timestamp"],
             "bbox": row["bbox"],
             "url": get_media_url(row["path"]) if row["path"] else None,
             "capture": (

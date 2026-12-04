@@ -33,7 +33,7 @@ export const useOccurrenceDetections = ({
     results: any[]
   }>({
     enabled: !!projectId,
-    queryKey: [API_ROUTES.DETECTIONS, occurrenceId],
+    queryKey: [API_ROUTES.DETECTIONS, projectId, occurrenceId],
     url: `${API_URL}/${API_ROUTES.DETECTIONS}/?${params}`,
   })
 

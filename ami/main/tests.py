@@ -4309,7 +4309,12 @@ class TestOccurrenceDetailWithoutDetections(APITestCase):
         """Also for an occurrence the project's default filters hide: the track and pages ignore them."""
         self.project.default_filters_score_threshold = 1.0
         self.project.save()
-        expected = list(self.occurrence.detections.order_by("timestamp", "pk").values_list("pk", flat=True))
+        # A detection's own time can drift from its capture's; the order follows the capture.
+        first = self.occurrence.detections.order_by("source_image__timestamp", "pk").first()
+        Detection.objects.filter(pk=first.pk).update(timestamp=first.timestamp + datetime.timedelta(days=365))
+        expected = list(
+            self.occurrence.detections.order_by("source_image__timestamp", "pk").values_list("pk", flat=True)
+        )
         track = self._get(f"/api/v2/occurrences/{self.occurrence.pk}/track/?project_id={self.project.pk}")
         self.assertEqual([item["id"] for item in track], expected)
         self.assertEqual(set(track[0]), {"id", "timestamp", "bbox", "url", "capture"})
