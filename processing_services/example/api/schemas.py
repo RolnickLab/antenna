@@ -95,7 +95,7 @@ class ClassificationResponse(pydantic.BaseModel):
         default=None,
         description=(
             "The raw logits output by the model, before any calibration or normalization. "
-            "Omit them if the model does not expose raw logits; do not send the probabilities here."
+            "Omit them if the model does not expose raw logits."
         ),
     )
     inference_time: float | None = None

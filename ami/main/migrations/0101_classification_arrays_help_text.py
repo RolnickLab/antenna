@@ -15,7 +15,7 @@ class Migration(migrations.Migration):
             name="logits",
             field=django.contrib.postgres.fields.ArrayField(
                 base_field=models.FloatField(),
-                help_text="The raw output of the last fully connected layer of the model, one value per class. This is the per-class output to keep: scores are computed from it.",
+                help_text="The raw output of the last fully connected layer of the model, one value per class. Always stored: the probabilities are computed from it.",
                 null=True,
                 size=None,
             ),
@@ -25,7 +25,7 @@ class Migration(migrations.Migration):
             name="scores",
             field=django.contrib.postgres.fields.ArrayField(
                 base_field=models.FloatField(),
-                help_text="The probability per class, as reported by the model, usually softmax(logits). Kept for older classifications without logits and to be removed once they have them. Stored only when it differs from softmax(logits); read probabilities with probabilities().",
+                help_text="Deprecated, to be removed: the probability per class as reported by the model. Stored only when it differs from what the logits give, such as calibrated scores, and on older rows without logits. Read probabilities with probabilities().",
                 null=True,
                 size=None,
             ),

@@ -134,15 +134,17 @@ class ClassificationResponse(pydantic.BaseModel):
     scores: list[float] = pydantic.Field(
         default=[],
         description=(
-            "The probability per class label, in category-map order, most commonly the softmax output. "
-            "Optional when logits are sent: Antenna then computes softmax(logits)."
+            "Deprecated in favour of logits: the probability per class label, in category-map order. "
+            "Optional when logits are sent. Stored only when it differs from what the logits give, "
+            "for example calibrated probabilities."
         ),
     )
     logits: list[float] | None = pydantic.Field(
         default=None,
         description=(
             "The raw output of the model's last layer, before softmax or calibration, in category-map order. "
-            "Omit it if the model does not expose raw logits; do not send the probabilities here."
+            "Antenna always stores this array and computes the probabilities from it. "
+            "Omit it if the model does not expose raw logits."
         ),
     )
     inference_time: float | None = None

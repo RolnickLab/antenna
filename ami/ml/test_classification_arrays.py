@@ -9,18 +9,19 @@ from ami.utils.stats import softmax
 
 
 class TestArraysToStore(SimpleTestCase):
-    """Only one copy of a classification's per-class information is stored when that loses nothing."""
+    """The logits are always stored; the scores only when they differ from what the logits give."""
 
     def test_scores_dropped_when_they_equal_softmax_of_logits(self):
         logits = [2.0, 1.0, 5.0]
         self.assertEqual(arrays_to_store(softmax(logits).tolist(), logits), (None, logits))
 
-    def test_logits_dropped_when_they_are_probabilities(self):
+    def test_scores_dropped_when_logits_are_a_copy_of_them(self):
+        """A service that sends its probabilities in both fields keeps them as logits only."""
         scores = softmax([2.0, 1.0, 5.0]).tolist()
-        self.assertEqual(arrays_to_store(scores, list(scores)), (scores, None))
+        self.assertEqual(arrays_to_store(scores, list(scores)), (None, scores))
 
     def test_real_logits_that_look_like_probabilities_are_kept(self):
-        """Dropping the scores here would make the logits read back as probabilities."""
+        """Real logits that sum to 1 keep their scores: without them the logits would be read as probabilities."""
         logits = [0.2, 0.3, 0.5]
         scores = softmax(logits).tolist()
         self.assertEqual(arrays_to_store(scores, logits), (scores, logits))

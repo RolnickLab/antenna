@@ -688,8 +688,9 @@ def reported_probabilities(classification_resp: ClassificationResponse) -> list[
     """
     The per-class probabilities a processing service reported: its scores, or softmax(logits).
 
-    A service may send only logits. The scores are used when sent, so that the top score
-    matches the value the service reported and earlier runs saved.
+    A service may send only logits. The deprecated scores are still used when sent, because a
+    re-run finds its existing row by an exact match on the top score, which earlier runs took
+    from the scores. Switching to the logits needs a tolerant re-run match (see #1513).
     """
     return classification_resp.scores or class_probabilities(classification_resp.logits, None)
 
@@ -829,11 +830,11 @@ def create_classification(
         logger.debug(
             "Duplicate classification found: "
             f"{existing_classification.taxon} from {existing_classification.algorithm}, "
-            "not creating a new one, but filling a missing category map and applying the one-copy array rule"
+            "not creating a new one, but filling a missing category map and applying the array storage rule"
         )
         # A row with logits keeps its own arrays: taking scores from another run would mix two
-        # results. A row without logits takes them from the response. Either way the one-copy
-        # rule then applies, so scores that duplicate the logits are dropped.
+        # results. A row without logits takes them from the response. Either way the storage
+        # rule then applies: the logits are kept, and scores that add nothing to them are dropped.
         if existing_classification.logits is not None:
             merged_scores, merged_logits = existing_classification.scores, existing_classification.logits
         else:
