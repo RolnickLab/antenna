@@ -26,6 +26,7 @@ import {
 import { SCORE_THRESHOLDS } from 'utils/constants'
 import { STRING, translate } from 'utils/language'
 import { useActiveCaptureId } from '../hooks/useActiveCapture'
+import { useActiveDetection } from '../hooks/useActiveDetection'
 import { useActiveOccurrences } from '../hooks/useActiveOccurrences'
 import { BoxStyle, bboxToPercentStyle } from './bbox'
 import { CaptureGhostTrail } from './capture-ghost-trail'
@@ -53,6 +54,8 @@ interface CaptureProps {
   captureId?: string
   defaultFilters: boolean
   detections: CaptureDetection[]
+  /** The capture the detections were loaded for. It lags captureId while the next capture loads. */
+  detectionsCaptureId?: string
   height: number | null
   showDetections?: boolean
   showPathCrops?: boolean
@@ -66,6 +69,7 @@ export const Capture = ({
   captureId,
   defaultFilters,
   detections,
+  detectionsCaptureId,
   height,
   showDetections,
   showPathCrops,
@@ -73,8 +77,61 @@ export const Capture = ({
   transformRef,
   width,
 }: CaptureProps) => {
-  const { activeOccurrences } = useActiveOccurrences()
+  const { activeOccurrences, setActiveOccurrences } = useActiveOccurrences()
   const { setActiveCaptureId } = useActiveCaptureId()
+  const { activeDetectionId } = useActiveDetection()
+  // A link can point at a detection rather than an occurrence, because a detection's id
+  // stays the same when the occurrence it belongs to changes. Following one selects the
+  // occurrence that holds that detection now.
+  const linkedOccurrenceId = activeDetectionId
+    ? detections.find((detection) => detection.id === activeDetectionId)
+        ?.occurrenceId
+    : undefined
+
+  // Applied once per linked detection, so the user can still deselect it afterwards.
+  const appliedLinkRef = useRef<string>()
+
+  useEffect(() => {
+    if (!linkedOccurrenceId || appliedLinkRef.current === activeDetectionId) {
+      return
+    }
+
+    appliedLinkRef.current = activeDetectionId
+    if (!activeOccurrences.includes(linkedOccurrenceId)) {
+      setActiveOccurrences([...activeOccurrences, linkedOccurrenceId])
+    }
+  }, [
+    activeDetectionId,
+    linkedOccurrenceId,
+    activeOccurrences,
+    setActiveOccurrences,
+  ])
+
+  // A link whose detection is not on the capture it opened says so, rather than
+  // silently selecting nothing. Only the first capture the link opened is checked: the
+  // detection is expected to be missing from the captures the user steps to afterwards.
+  const detectionsLoaded = !!captureId && detectionsCaptureId === captureId
+  const [linkCheck, setLinkCheck] = useState<{
+    captureId: string
+    detectionId: string
+  }>()
+
+  useEffect(() => {
+    if (
+      captureId &&
+      activeDetectionId &&
+      detectionsLoaded &&
+      linkCheck?.detectionId !== activeDetectionId
+    ) {
+      setLinkCheck({ captureId, detectionId: activeDetectionId })
+    }
+  }, [activeDetectionId, captureId, detectionsLoaded, linkCheck])
+
+  const linkMissing =
+    detectionsLoaded &&
+    linkCheck?.detectionId === activeDetectionId &&
+    linkCheck?.captureId === captureId &&
+    !detections.some((detection) => detection.id === activeDetectionId)
 
   // Which occurrence the operator asked to see the path of. Kept while that
   // occurrence stays selected, so stepping between captures redraws the same path.
@@ -302,6 +359,16 @@ export const Capture = ({
           onDismiss={() => setPathOccurrenceId(undefined)}
           onSelectCapture={setActiveCaptureId}
         />
+      ) : null}
+      {linkMissing ? (
+        <span
+          className="absolute top-2 right-2 px-2.5 py-1 rounded-full bg-neutral-900/70 text-generic-white text-xs pointer-events-none select-none"
+          role="status"
+        >
+          {translate(STRING.LINK_DETECTION_MISSING, {
+            id: activeDetectionId as string,
+          })}
+        </span>
       ) : null}
       {zoomPercent !== null ? (
         <span className="absolute bottom-2 left-2 px-2.5 py-1 rounded-full bg-neutral-900/70 text-generic-white text-xs tabular-nums pointer-events-none select-none">

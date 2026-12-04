@@ -5,6 +5,8 @@ export interface UserPreferences {
     label: string
     value: string
   }[]
+  /** Fill the boxes along an occurrence's path with each detection's crop, not just an outline. */
+  showPathCrops?: boolean
   termsMessageSeen?: boolean
 }
 
