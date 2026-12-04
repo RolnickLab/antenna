@@ -97,6 +97,34 @@ def unprocessed_captures(event: Event) -> int:
     )
 
 
+def gap_links(detections: Sequence[Detection], position: dict[int, int]) -> dict[int, int]:
+    """Earlier links that skip a processed capture, ``{earlier detection: later detection}``.
+
+    A link joins detections on neighbouring processed captures. One that skips a capture was made before
+    that capture was processed, and a forced run may replace it with links through the capture.
+    """
+    capture_of = {d.pk: d.source_image_id for d in detections}
+    return {
+        d.pk: d.next_detection_id
+        for d in detections
+        if d.next_detection_id in capture_of
+        and position[capture_of[d.next_detection_id]] - position[d.source_image_id] > 1
+    }
+
+
+def _rejoins(source: int, target: int, links: Sequence[Link]) -> bool:
+    """Whether ``links`` lead from ``source`` to ``target``; each link moves one processed capture forward."""
+    following = {earlier: later for earlier, later, _ in links}
+    current = following.get(source)
+    seen = set()
+    while current is not None and current not in seen:
+        if current == target:
+            return True
+        seen.add(current)
+        current = following.get(current)
+    return False
+
+
 @dataclasses.dataclass
 class SessionPlan:
     """What a run would change in one session, worked out without writing anything.
@@ -120,6 +148,8 @@ class SessionPlan:
     transitions_without_dimensions: int
     # Timed captures of the session that no one has processed yet; the run left them out.
     unprocessed_captures: int = 0
+    # Detections whose earlier link skipped captures processed since; this run links them through those captures.
+    replaced_links: list[int] = dataclasses.field(default_factory=list)
 
     def occurrence_ids(self) -> set[int]:
         return {occurrence_id for _, occurrence_id in self.snapshot.values() if occurrence_id is not None}
@@ -134,7 +164,8 @@ def iter_transition_links(
     """Yield the proposed links for each pair of consecutive captures, in order, saving nothing.
 
     A detection that already links to a next one is not a candidate to link from, and one that an
-    earlier link already points at is not a candidate to link to, so a run never replaces a link.
+    earlier link already points at is not a candidate to link to. A forced run frees the two ends of a link
+    that skips captures processed since, so they can be matched through those captures; see ``gap_links``.
     Yields None for a transition that is not compared (the earlier capture has no dimensions) and an
     empty list for one over the interval limit.
     """
@@ -201,34 +232,58 @@ def plan_session_links(
     for det in detections:
         detections_by_capture[det.source_image_id].append(det)
 
+    snapshot = {d.pk: (d.next_detection_id, d.occurrence_id) for d in detections}
+    # A forced run may replace a link that skips captures processed since it was made; see gap_links.
+    gaps = {} if config.require_fresh_event else gap_links(detections, position)
+    by_pk = {d.pk: d for d in detections}
+    for source, target in gaps.items():
+        by_pk[source].next_detection_id = None
+        by_pk[target].has_previous = False
+
     transitions = len(source_images) - 1
     links: list[Link] = []
     without_dimensions = 0
-    for i, proposed in enumerate(iter_transition_links(source_images, detections_by_capture, config, logger)):
-        if proposed is None:
-            without_dimensions += 1
-        else:
-            links.extend(proposed)
-        if progress_cb:
-            progress_cb((i + 1) / transitions)
+    try:
+        for i, proposed in enumerate(iter_transition_links(source_images, detections_by_capture, config, logger)):
+            if proposed is None:
+                without_dimensions += 1
+            else:
+                links.extend(proposed)
+            if progress_cb:
+                progress_cb((i + 1) / transitions)
+    finally:
+        for source, target in gaps.items():
+            by_pk[source].next_detection_id = target
+            by_pk[target].has_previous = True
     too_far = sum(
         captures_too_far_apart(source_images[i].timestamp, source_images[i + 1].timestamp, config)
         for i in range(transitions)
     )
 
-    snapshot = {d.pk: (d.next_detection_id, d.occurrence_id) for d in detections}
     identified = identified_taxa({occurrence_id for _, occurrence_id in snapshot.values() if occurrence_id})
-    all_links = {pk: next_id for pk, (next_id, _) in snapshot.items() if next_id is not None}
-    all_links.update({source: target for source, target, _ in links})
-    merges = merge_groups(
-        [d.pk for d in detections],
-        {pk: occurrence_id for pk, (_, occurrence_id) in snapshot.items()},
-        all_links,
-        {source: cost for source, _, cost in links},
-        identified,
-    )
-    refused = set(merges.refused_links)
-    made = [link for link in links if link[0] not in refused]
+    earlier_links = {pk: next_id for pk, (next_id, _) in snapshot.items() if next_id is not None}
+    replaced: set[int] = set(gaps)
+    while True:
+        all_links = {pk: next_id for pk, next_id in earlier_links.items() if pk not in replaced}
+        all_links.update({source: target for source, target, _ in links})
+        merges = merge_groups(
+            [d.pk for d in detections],
+            {pk: occurrence_id for pk, (_, occurrence_id) in snapshot.items()},
+            all_links,
+            {source: cost for source, _, cost in links},
+            identified,
+        )
+        refused = set(merges.refused_links)
+        made = [link for link in links if link[0] not in refused]
+        # A gap is replaced only when the new links join its two detections again, through the captures
+        # between them. Otherwise the earlier link is restored and the new links at its ends are dropped,
+        # so the two are never left joined through a capture whose link was refused or not found.
+        broken = {source for source in replaced if not _rejoins(source, gaps[source], made)}
+        if not broken:
+            break
+        replaced -= broken
+        restored_targets = {gaps[source] for source in broken}
+        links = [link for link in links if link[0] not in broken and link[1] not in restored_targets]
     return SessionPlan(
         event=event,
         source_images=source_images,
@@ -242,6 +297,7 @@ def plan_session_links(
         transitions_too_far_apart=too_far,
         transitions_without_dimensions=without_dimensions,
         unprocessed_captures=unprocessed,
+        replaced_links=sorted(replaced),
     )
 
 
@@ -315,10 +371,11 @@ def preview_counts(plan: SessionPlan, emptied: dict[int, int] | None = None) -> 
         "transitions_without_dimensions": plan.transitions_without_dimensions,
         "unprocessed_captures": plan.unprocessed_captures,
         "sessions_with_unprocessed_captures": int(plan.unprocessed_captures > 0),
+        "links_replaced": len(plan.replaced_links),
     }
 
 
-def _set_detection_column(column: str, values: dict[int, int]) -> None:
+def _set_detection_column(column: str, values: dict[int, int | None]) -> None:
     """Set one id column on many detections in a single statement, ``{detection id: value}``.
 
     ``bulk_update`` would build a CASE with a branch per row, which takes seconds of Python for a busy
@@ -498,6 +555,9 @@ def write_session_plan(
     emptied = emptied_occurrences(plan)
     counters = preview_counts(plan, emptied)
 
+    # The unique index on next_detection is checked row by row, so a replaced link is cleared before the
+    # links through the newly processed captures point at its later detection.
+    _set_detection_column("next_detection_id", {source: None for source in plan.replaced_links})
     _set_detection_column("next_detection_id", {source: target for source, target, _ in plan.links})
 
     # Groups with no occurrence get a new one in the session.
@@ -723,6 +783,8 @@ class TrackingTask(BasePostProcessingTask):
             metrics["Identifications moved"] = totals["identifications_moved"]
         if self.config.max_capture_interval_seconds is not None:
             metrics["Capture pairs too far apart to compare"] = totals["transitions_too_far_apart"]
+        if totals["links_replaced"]:
+            metrics["Links replaced to add captures processed later"] = totals["links_replaced"]
         if totals["unprocessed_captures"]:
             metrics["Captures not processed yet"] = totals["unprocessed_captures"]
             metrics["Sessions with captures not processed yet"] = totals["sessions_with_unprocessed_captures"]

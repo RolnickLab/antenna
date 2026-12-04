@@ -139,8 +139,10 @@ class TrackingConfig(pydantic.BaseModel):
         title="Only track sessions that have not been tracked",
         description=(
             "Skip a session when any of its detections is already linked to a next one. Turned off, a run "
-            "adds links between detections that have none and merges the occurrences they join; it never "
-            "removes or replaces a link, and never takes a detection out of its occurrence."
+            "adds links between detections that have none and merges the occurrences they join. It also "
+            "replaces a link that skipped captures processed since, but only when new links join the same two "
+            "detections through those captures. It never removes any other link, and never takes a detection "
+            "out of its occurrence."
         ),
     )
 

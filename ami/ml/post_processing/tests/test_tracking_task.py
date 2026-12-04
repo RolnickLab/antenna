@@ -174,6 +174,80 @@ class TestTrackingSessions(_TrackingCase):
         self.run_task(event, require_fresh_event=False)
         self.assertEqual(self.occurrence_sizes(event), [3])
 
+    def _track_with_a_gap(self, layout):
+        """Track a session whose captures marked None are not processed yet, then process them with BOX."""
+        captures = create_session(
+            self.deployment, [None if boxes is None else boxes for boxes in layout], self.taxa[0]
+        )
+        event = captures[0].event
+        self.run_task(event)
+        gaps = [capture for capture, boxes in zip(captures, layout) if boxes is None]
+        return captures, event, gaps
+
+    def test_a_forced_run_adds_a_capture_processed_after_its_neighbours_were_linked(self):
+        """The earlier link from the first to the last capture is replaced by links through the middle one."""
+        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX]])
+        self.assertEqual(self.occurrence_sizes(event), [2])
+        middle = add_detection(gaps[0], BOX, self.taxa[0])
+        job = self.make_job()
+
+        self.run_task(event, job=job, require_fresh_event=False)
+
+        first, last = captures[0].detections.get(), captures[2].detections.get()
+        first.refresh_from_db()
+        middle.refresh_from_db()
+        self.assertEqual((first.next_detection_id, middle.next_detection_id), (middle.pk, last.pk))
+        self.assertEqual(self.occurrence_sizes(event), [3])
+        self.assertEqual(self.job_params(job)["Links replaced to add captures processed later"], 1)
+
+    def test_a_gap_whose_new_capture_does_not_match_keeps_its_earlier_link(self):
+        """Without links through the new capture, the first and last stay linked and the new one stays apart."""
+        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX]])
+        add_detection(gaps[0], [3000, 2000, 3050, 2050], self.taxa[0])
+
+        self.run_task(event, require_fresh_event=False)
+
+        first, last = captures[0].detections.get(), captures[2].detections.get()
+        first.refresh_from_db()
+        self.assertEqual(first.next_detection_id, last.pk)
+        self.assertEqual(self.occurrence_sizes(event), [1, 2])
+
+    def test_a_gap_is_kept_when_the_new_capture_is_identified_as_another_taxon(self):
+        """A link refused because identifications disagree leaves the earlier link and both occurrences as is."""
+        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX]])
+        middle = add_detection(gaps[0], BOX, self.taxa[0])
+        first = captures[0].detections.get()
+        Identification.objects.create(user=UserFactory(), taxon=self.taxa[0], occurrence=first.occurrence)
+        Identification.objects.create(user=UserFactory(), taxon=self.taxa[1], occurrence=middle.occurrence)
+
+        self.run_task(event, require_fresh_event=False)
+
+        first.refresh_from_db()
+        self.assertEqual(first.next_detection_id, captures[2].detections.get().pk)
+        self.assertEqual(self.occurrence_sizes(event), [1, 2])
+        self.assertEqual(Identification.objects.filter(occurrence__event=event, withdrawn=False).count(), 2)
+
+    def test_a_forced_run_fills_several_gaps_in_one_session(self):
+        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX], None, [BOX]])
+        self.assertEqual(self.occurrence_sizes(event), [3])
+        for capture in gaps:
+            add_detection(capture, BOX, self.taxa[0])
+
+        self.run_task(event, require_fresh_event=False)
+
+        self.assertEqual(self.occurrence_sizes(event), [5])
+        self.assertEqual(self.links(event).count(), 4)
+
+    def test_a_run_that_is_not_forced_leaves_a_gap_alone(self):
+        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX]])
+        add_detection(gaps[0], BOX, self.taxa[0])
+
+        self.run_task(event)
+
+        first = captures[0].detections.get()
+        self.assertEqual(first.next_detection_id, captures[2].detections.get().pk)
+        self.assertEqual(self.occurrence_sizes(event), [1, 2])
+
     def test_chains_joined_through_an_earlier_grouping_become_one_occurrence(self):
         """An earlier grouping put the first and last detections in one occurrence. The run links the first
         detection to a neighbour and the last to another, so both chains and that occurrence become one.
