@@ -949,12 +949,12 @@ class Occurrence(BaseModel):
                 save=True,
             )
 
-        if self.determination and not self.determination_score:
+        if self.determination and self.determination_score is None:
             # This may happen for legacy occurrences that were created
             # before the determination_score field was added
             # @TODO remove
             self.determination_score = self.get_determination_score()
-            if not self.determination_score:
+            if self.determination_score is None:
                 logger.warning(f"Could not determine score for {self}")
             else:
                 self.save(update_determination=False)
@@ -1000,8 +1000,6 @@ def update_occurrence_determination(
     The `occurrence` object may already have a different un-saved determination set
     so it is necessary to retrieve the current determination from the database, but
     this can also be passed in as an argument to avoid an extra database query.
-
-    @TODO Add tests for this important method!
     """
     needs_update = False
 
@@ -1009,31 +1007,40 @@ def update_occurrence_determination(
     occurrence.__dict__.pop("best_identification", None)
     occurrence.__dict__.pop("best_prediction", None)
 
-    current_determination = (
-        current_determination
-        or Occurrence.objects.select_related("determination")
-        .values("determination")
-        .get(pk=occurrence.pk)["determination"]
+    # Compare by id: the database lookup returns an id, while callers pass a Taxon.
+    # Comparing a Taxon to an id always reports a change and saves the occurrence again.
+    current_determination_id = (
+        current_determination.pk
+        if current_determination
+        else Occurrence.objects.values_list("determination_id", flat=True).get(pk=occurrence.pk)
     )
     new_determination = None
     new_score = None
 
     top_identification = occurrence.best_identification
-    if top_identification and top_identification.taxon and top_identification.taxon != current_determination:
-        new_determination = top_identification.taxon
-        new_score = top_identification.score
-    elif not top_identification:
+    if top_identification:
+        # A human identification wins, with its own fixed score. The default score
+        # filter checks this column, so a verified occurrence must not fall back to a
+        # low machine score and be hidden. The interface shows the machine score
+        # separately. See #1486.
+        if top_identification.taxon:
+            new_determination = top_identification.taxon
+            new_score = top_identification.score
+    else:
+        # A machine prediction wins. The score follows it even when the taxon is the
+        # same: class masking re-scores a classification without changing its winner,
+        # and a stale lower score hides the occurrence below the project's threshold.
         top_prediction = occurrence.best_prediction
-        if top_prediction and top_prediction.taxon and top_prediction.taxon != current_determination:
+        if top_prediction and top_prediction.taxon:
             new_determination = top_prediction.taxon
             new_score = top_prediction.score
 
-    if new_determination and new_determination != current_determination:
-        logger.debug(f"Changing det. of {occurrence} from {current_determination} to {new_determination}")
+    if new_determination and new_determination.pk != current_determination_id:
+        logger.debug(f"Changing det. of {occurrence} from {current_determination_id} to {new_determination}")
         occurrence.determination = new_determination
         needs_update = True
 
-    if new_score and new_score != occurrence.determination_score:
+    if new_score is not None and new_score != occurrence.determination_score:
         logger.debug(f"Changing det. score of {occurrence} from {occurrence.determination_score} to {new_score}")
         occurrence.determination_score = new_score
         needs_update = True
