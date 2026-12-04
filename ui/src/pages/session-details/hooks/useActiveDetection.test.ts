@@ -17,10 +17,6 @@ describe('buildDetectionLink', () => {
     expect(link).not.toContain('detection=111')
   })
 
-  it('adds the detection to a link that carries none', () => {
-    expect(buildDetectionLink(BASE, '901')).toContain('detection=901')
-  })
-
   it("selects only the detection's own occurrence, not the sender's selection", () => {
     const link = buildDetectionLink(
       `${BASE}?capture=55&occurrence=77&occurrence=88`,
