@@ -1,6 +1,6 @@
 from rest_framework.pagination import LimitOffsetPagination
 
-from .permissions import add_collection_level_permissions
+from .permissions import add_collection_level_permissions, get_permission_checker
 
 
 class LimitOffsetPaginationWithPermissions(LimitOffsetPagination):
@@ -9,7 +9,11 @@ class LimitOffsetPaginationWithPermissions(LimitOffsetPagination):
         project = self._get_project()
         paginated_response = super().get_paginated_response(data=data)
         paginated_response.data = add_collection_level_permissions(
-            user=self.request.user, response_data=paginated_response.data, model=model, project=project
+            user=self.request.user,
+            response_data=paginated_response.data,
+            model=model,
+            project=project,
+            checker=get_permission_checker(self.request),
         )
         return paginated_response
 

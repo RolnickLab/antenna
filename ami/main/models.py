@@ -23,7 +23,7 @@ from django.db.models.fields.files import ImageFieldFile
 from django.db.models.functions import Coalesce
 from django.template.defaultfilters import filesizeformat
 from django.utils import timezone
-from guardian.shortcuts import get_perms
+from guardian.core import ObjectPermissionChecker
 from rest_framework.request import Request
 
 import ami.tasks
@@ -263,10 +263,10 @@ class UserProjectMembership(BaseModel):
             return True
         return super().check_permission(user, action)
 
-    def get_user_object_permissions(self, user) -> list[str]:
+    def get_user_object_permissions(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
         # Return delete permission if user is the same as the membership user
-        user_permissions = super().get_user_object_permissions(user)
-        if user == self.user:
+        user_permissions = super().get_user_object_permissions(user, checker)
+        if user.is_authenticated and user.pk == self.user_id:
             if "delete" not in user_permissions:
                 user_permissions.append("delete")
         return user_permissions
@@ -1915,13 +1915,9 @@ class SourceImage(BaseModel):
         if action in ["star", "unstar"]:
             return user.has_perm(Project.Permissions.STAR_SOURCE_IMAGE, project)
 
-    def get_custom_user_permissions(self, user) -> list[str]:
-        project = self.get_project()
-        if not project:
-            return []
-
+    def get_custom_user_permissions(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
         custom_perms = set()
-        perms = get_perms(user, project)
+        perms = self.get_user_project_perms(user, checker)
         for perm in perms:
             # permissions are in the format "action_modelname"
             if perm.endswith("_sourceimage"):
