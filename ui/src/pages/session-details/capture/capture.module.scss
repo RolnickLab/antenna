@@ -125,7 +125,12 @@ $inverse-zoom: var(--inverse-zoom, 1);
   // Rings are box-shadows, not outlines: browsers round an outline up to 1px of the
   // unzoomed image, which at high zoom is a thick band. A box-shadow is not rounded.
   --box-color: var(--color-success);
-  box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--box-color);
+  // Empty until the box has keyboard focus; see :focus-visible below.
+  --focus-ring: 0 0 transparent;
+  // How far out the focus ring reaches: just past the box's own outermost ring.
+  --focus-outset: 4px;
+  box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--box-color),
+    var(--focus-ring);
 
   &.warning {
     --box-color: var(--color-warning);
@@ -144,9 +149,11 @@ $inverse-zoom: var(--inverse-zoom, 1);
   // it visible on light backgrounds such as a white sheet, then a soft glow. The dark
   // ring ends 7px out, which is SELECTED_RING_OUTSET in ghost-labels.ts; change both.
   &.active {
+    --focus-outset: 9px;
     box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--color-generic-white),
       0 0 0 calc(5px * #{$inverse-zoom}) var(--box-color),
       0 0 0 calc(7px * #{$inverse-zoom}) var(--color-generic-black),
+      var(--focus-ring),
       0 0 calc(12px * #{$inverse-zoom}) calc(8px * #{$inverse-zoom})
         color-mix(in srgb, var(--color-generic-white) 45%, transparent);
   }
@@ -157,10 +164,12 @@ $inverse-zoom: var(--inverse-zoom, 1);
     }
   }
 
-  // The same ring as a path ghost frame, so focus reads the same over the capture.
+  // Keyboard focus adds a 2px ring in the path frames' focus colour outside the box's
+  // own rings, kept as a box-shadow so it stays thin at high zoom.
   &:focus-visible {
-    outline: calc(2px * #{$inverse-zoom}) solid var(--color-secondary-400);
-    outline-offset: calc(1px * #{$inverse-zoom});
+    outline: none;
+    --focus-ring: 0 0 0 calc(var(--focus-outset) * #{$inverse-zoom})
+      var(--color-secondary-400);
   }
 }
 
