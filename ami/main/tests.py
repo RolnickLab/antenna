@@ -4274,6 +4274,34 @@ class TestOccurrenceDetailWithoutDetections(APITestCase):
         for field in ("detection_images", "best_machine_prediction", "determination_details", "predictions"):
             self.assertEqual(lean[field], full[field], field)
 
+    def test_detail_best_prediction_matches_the_full_detail_across_algorithms_and_ties(self):
+        """The lean detail's best prediction follows the prefetch rule with several algorithms and tied scores.
+
+        Each algorithm's top scores are the candidates; terminal first, then score, then the newest wins.
+        """
+        import datetime
+
+        from ami.main.models import Classification
+        from ami.ml.models import Algorithm
+
+        taxon = Taxon.objects.filter(projects=self.project).first()
+        first, second, *_ = self.occurrence.detections.order_by("pk")
+        other = Algorithm.objects.create(name="Second classifier", key="second-classifier", task_type="classification")
+        now = datetime.datetime.now()
+        # A non-terminal top score that beats every terminal one, and a tie on the other algorithm.
+        Classification.objects.create(
+            detection=first, taxon=taxon, algorithm=other, score=0.99, terminal=False, timestamp=now
+        )
+        for detection in (first, second):
+            Classification.objects.create(
+                detection=detection, taxon=taxon, algorithm=other, score=0.97, terminal=True, timestamp=now
+            )
+
+        lean = self._get(self._detail_url())
+        full = self._get(self._detail_url("&with_detections=true"))
+        self.assertEqual(lean["best_machine_prediction"], full["best_machine_prediction"])
+        self.assertEqual(lean["determination_details"], full["determination_details"])
+
     def test_pages_and_track_list_every_detection_in_the_same_order(self):
         expected = list(self.occurrence.detections.order_by("timestamp", "pk").values_list("pk", flat=True))
         track = self._get(f"/api/v2/occurrences/{self.occurrence.pk}/track/?project_id={self.project.pk}")

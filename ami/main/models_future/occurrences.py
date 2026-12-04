@@ -8,11 +8,10 @@ import collections
 import datetime
 import functools
 import logging
-import typing
 from typing import TYPE_CHECKING, Final, final
 
 from django.apps import apps
-from django.db import connection, models
+from django.db import models
 from django.db.models import Count, Exists, OuterRef, Prefetch, Q, QuerySet, Subquery
 from rest_framework.request import Request
 
@@ -219,20 +218,6 @@ def defer_unserialized_fields(qs: QuerySet, *relations: str) -> QuerySet:
 # time, then id. Postgres sorts a missing timestamp last.
 DETECTION_TRACK_ORDER = ("timestamp", "pk")
 
-# The same rule as best_prediction_from_prefetch, in SQL. The best-label rule is written in several
-# places with different tiebreakers; see #1592 for making it one.
-_BEST_PREDICTION_SQL = """
-    SELECT DISTINCT ON (occurrence_id) occurrence_id, id
-    FROM (
-        SELECT d.occurrence_id, c.id, c.terminal, c.score,
-            c.score = MAX(c.score) OVER (PARTITION BY d.occurrence_id, c.algorithm_id) AS top_of_algorithm
-        FROM main_classification c JOIN main_detection d ON d.id = c.detection_id
-        WHERE d.occurrence_id = ANY(%s) AND c.score IS NOT NULL
-    ) ranked
-    WHERE top_of_algorithm
-    ORDER BY occurrence_id, terminal DESC, score DESC, id DESC
-"""
-
 
 def prefetch_frame_classifications() -> Prefetch:
     """A detection's classifications as nested responses show them, without the per-class arrays.
@@ -251,23 +236,21 @@ def prefetch_frame_classifications() -> Prefetch:
     )
 
 
-def best_predictions(occurrence_ids: typing.Sequence[int]) -> dict[int, Classification]:
-    """Each occurrence's best machine prediction, by occurrence id, in two queries.
+def best_prediction(occurrence_id: int) -> Classification | None:
+    """The occurrence's best machine prediction, in one query, by the rule of ``best_prediction_from_prefetch``.
 
-    Follows ``best_prediction_from_prefetch``: the top-scoring classification of each algorithm,
-    then terminal first, the highest score and the newest. Occurrences without one are left out.
+    Each algorithm's top-scoring classifications are the candidates, and BEST_MACHINE_PREDICTION_ORDER picks
+    among them. Classifications without a score are skipped. See #1592 for making the best-label rule one.
     """
     from ami.main.models import Classification
 
-    if not occurrence_ids:
-        return {}
-    with connection.cursor() as cursor:
-        cursor.execute(_BEST_PREDICTION_SQL, [list(occurrence_ids)])
-        best_ids = dict(cursor.fetchall())
-    classifications = defer_unserialized_fields(
-        Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm"), "applied_to"
-    ).in_bulk(best_ids.values())
-    return {occurrence_id: classifications[pk] for occurrence_id, pk in best_ids.items() if pk in classifications}
+    candidates = (
+        Classification.objects.filter(detection__occurrence_id=occurrence_id, score__isnull=False)
+        .annotate(top_of_algorithm=models.Window(models.Max("score"), partition_by=[models.F("algorithm_id")]))
+        .filter(score=models.F("top_of_algorithm"))
+        .select_related("taxon", "algorithm", "applied_to__algorithm")
+    )
+    return defer_unserialized_fields(candidates, "applied_to").order_by(*BEST_MACHINE_PREDICTION_ORDER).first()
 
 
 def detection_image_urls(occurrence_id: int, limit: int | None) -> list[str]:

@@ -1735,11 +1735,11 @@ class OccurrenceDetailSerializer(OccurrenceSerializer):
 
     def best_prediction(self, obj: Occurrence) -> Classification | None:
         # Memoized: both determination_details and best_machine_prediction ask for it.
-        from ami.main.models_future.occurrences import best_predictions
+        from ami.main.models_future.occurrences import best_prediction
 
         cache = self.context.setdefault("_best_predictions", {})
         if obj.pk not in cache:
-            cache[obj.pk] = best_predictions([obj.pk]).get(obj.pk)
+            cache[obj.pk] = best_prediction(obj.pk)
         return cache[obj.pk]
 
 
