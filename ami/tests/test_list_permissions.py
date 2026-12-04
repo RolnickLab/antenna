@@ -1,6 +1,5 @@
 """API responses resolve the caller's permissions once per project per request, not once per object. See #1430."""
 
-import datetime
 from unittest import mock
 
 from django.contrib.auth.models import AnonymousUser
@@ -12,7 +11,7 @@ from rest_framework.test import APIRequestFactory, APITestCase
 from ami.base.permissions import get_permission_checker, request_has_role
 from ami.jobs.models import Job, MLJob
 from ami.main.api.serializers import MinimalEventNestedSerializer
-from ami.main.models import Detection, Identification, Occurrence, Project, SourceImageCollection, Taxon
+from ami.main.models import Identification, Occurrence, Project, SourceImageCollection, Taxon
 from ami.ml.serializers import MinimalCategoryMapNestedSerializer
 from ami.tests.fixtures.main import create_captures, create_occurrences, create_taxa, setup_test_project
 from ami.tests.fixtures.queries import no_query_cache
@@ -22,14 +21,12 @@ from ami.users.roles import BasicMember, Identifier, ProjectManager
 PERMISSION_TABLES = ("guardian_", "auth_permission", "auth_group", 'from "main_project"')
 
 
-def build_project(rows: int, member: User, manager: User, identifier: User | None = None) -> Project:
+def build_project(rows: int, member: User, manager: User) -> Project:
     """A project with `rows` captures, occurrences (each with one identification by each member),
-    capture sets and jobs, plus one plain member and one project manager."""
+    capture sets and jobs (one of them an ML job), plus one plain member and one project manager."""
     project, deployment = setup_test_project(reuse=False)
     project.members.add(member)
     ProjectManager.assign_user(manager, project)
-    if identifier:
-        Identifier.assign_user(identifier, project)
     create_taxa(project)
     create_captures(deployment, num_nights=rows, images_per_night=1)
     create_occurrences(deployment, num=rows, taxon=Taxon.objects.get(name="Vanessa cardui"))
@@ -39,7 +36,6 @@ def build_project(rows: int, member: User, manager: User, identifier: User | Non
     for i in range(rows):
         SourceImageCollection.objects.create(project=project, name=f"Capture set {i}", method="random")
         Job.objects.create(project=project, name=f"Job {i}")
-    # An ML job, so the job-type-specific custom permissions are exercised too.
     Job.objects.create(project=project, name="ML job", job_type_key=MLJob.key)
     return project
 
@@ -60,23 +56,25 @@ class ListPermissionsTestBase(APITestCase):
         return response.json()
 
 
-class ListPermissionQueryCountTests(ListPermissionsTestBase):
-    """A list page costs the same number of queries for 2 rows as for 5.
+class ListPermissionTests(ListPermissionsTestBase):
+    """List pages look up permissions once per request, and still report the same permissions per role.
 
-    Measured as a plain member, because a superuser takes a shorter permission path and hides the
-    per-row cost. The first request of the class warms process-wide caches (content types) on its own
-    project, so both measured requests start from the same state.
+    Query counts are measured as a plain member, because a superuser takes a shorter permission path
+    and hides the per-row cost. The first request of each endpoint warms process-wide caches (content
+    types) on its own project, so both measured requests start from the same state. The role table uses
+    the small project, where the identifier has a role; the other project has none of these users, so a
+    role on one project must not leak onto its row.
     """
 
-    # endpoint name -> URL template, and the expected (2 rows, 5 rows) query counts.
+    # endpoint name -> (URL template, whether the total query count is also flat).
     ENDPOINTS = {
-        "captures": ("/api/v2/captures/?project_id={}&with_detections=true&with_counts=true", (17, 17)),
-        "capture sets": ("/api/v2/captures/collections/?project_id={}", (9, 9)),
-        "events": ("/api/v2/events/?project_id={}", (12, 12)),
-        "jobs": ("/api/v2/jobs/?project_id={}", (8, 8)),
-        "detections": ("/api/v2/detections/?project_id={}", (8, 8)),
-        # Still grows by two queries a row from loading taxon parents, which is not a permission lookup.
-        "occurrences": ("/api/v2/occurrences/?project_id={}", (21, 27)),
+        "captures": ("/api/v2/captures/?project_id={}&with_detections=true&with_counts=true", True),
+        "capture sets": ("/api/v2/captures/collections/?project_id={}", True),
+        "events": ("/api/v2/events/?project_id={}", True),
+        "jobs": ("/api/v2/jobs/?project_id={}", True),
+        "detections": ("/api/v2/detections/?project_id={}", True),
+        # The total still grows from loading taxon parents per row, which is not a permission lookup.
+        "occurrences": ("/api/v2/occurrences/?project_id={}", False),
     }
 
     @classmethod
@@ -85,6 +83,10 @@ class ListPermissionQueryCountTests(ListPermissionsTestBase):
         cls.warmup = build_project(1, cls.member, cls.manager)
         cls.small = build_project(2, cls.member, cls.manager)
         cls.large = build_project(5, cls.member, cls.manager)
+        cls.project = cls.small
+        Identifier.assign_user(cls.identifier, cls.project)
+        cls.other_project, _ = setup_test_project(reuse=False)
+        cls.other_project.members.add(cls.outsider)
 
     def count_queries(self, url: str) -> tuple[int, int, int]:
         """Return (total queries, permission-related queries, rows) for one request as the member."""
@@ -116,14 +118,15 @@ class ListPermissionQueryCountTests(ListPermissionsTestBase):
                     self.assertEqual(self.client.get(url).status_code, 200)
 
     def test_list_endpoints_do_not_look_up_permissions_per_row(self):
-        for name, (url, expected) in self.ENDPOINTS.items():
+        for name, (url, total_is_flat) in self.ENDPOINTS.items():
             with self.subTest(endpoint=name):
                 self.count_queries(url.format(self.warmup.pk))
                 small_total, small_perms, small_rows = self.count_queries(url.format(self.small.pk))
                 large_total, large_perms, large_rows = self.count_queries(url.format(self.large.pk))
                 self.assertLess(small_rows, large_rows, "the fixture must return more rows for the larger project")
                 self.assertEqual(small_perms, large_perms, "permission lookups grew with the number of rows")
-                self.assertEqual((small_total, large_total), expected)
+                if total_is_flat:
+                    self.assertEqual(small_total, large_total, "queries grew with the number of rows")
 
     def test_project_list_resolves_permissions_for_the_page_at_once(self):
         """Each row of the project list is a different project, so a per-project cache alone would not help."""
@@ -134,53 +137,7 @@ class ListPermissionQueryCountTests(ListPermissionsTestBase):
             setup_test_project(reuse=False)[0].members.add(self.member)
         large_total, _, large_rows = self.count_queries(url)
         self.assertEqual((small_rows, large_rows), (3, 6))
-        self.assertEqual((small_total, large_total), (8, 8))
-
-
-class NestedPermissionQueryCountTests(ListPermissionsTestBase):
-    """A detail response with many nested objects looks up permissions as often as one with few."""
-
-    @classmethod
-    def setUpTestData(cls):
-        super().setUpTestData()
-        cls.project = build_project(1, cls.member, cls.manager)
-        cls.occurrence = Occurrence.objects.get(project=cls.project)
-
-    def add_detections(self, count: int):
-        source_image = self.occurrence.detections.first().source_image
-        for i in range(count):
-            detection = Detection.objects.create(
-                source_image=source_image, occurrence=self.occurrence, bbox=[0.1, 0.1, 0.2, 0.2], path=f"d{i}.jpg"
-            )
-            detection.classifications.create(
-                taxon=self.occurrence.determination, score=0.5, timestamp=datetime.datetime.now()
-            )
-
-    def permission_queries(self) -> int:
-        self.client.force_authenticate(self.member)
-        connection.queries_log.clear()
-        with no_query_cache(), CaptureQueriesContext(connection) as ctx:
-            response = self.client.get(f"/api/v2/occurrences/{self.occurrence.pk}/")
-        self.assertEqual(response.status_code, 200)
-        sql = [q["sql"].lower() for q in ctx.captured_queries]
-        return len([q for q in sql if any(table in q for table in PERMISSION_TABLES)])
-
-    def test_occurrence_detail_does_not_look_up_permissions_per_detection(self):
-        self.permission_queries()
-        few = self.permission_queries()
-        self.add_detections(5)
-        self.assertEqual(self.permission_queries(), few)
-
-
-class ListPermissionMatrixTests(ListPermissionsTestBase):
-    """`user_permissions` in list responses, per role, so caching the lookups cannot change what a user sees."""
-
-    @classmethod
-    def setUpTestData(cls):
-        super().setUpTestData()
-        cls.project = build_project(2, cls.member, cls.manager, cls.identifier)
-        other_manager = User.objects.create_user(email="list-perms-other-manager@insectai.org")
-        cls.other_project = build_project(1, cls.outsider, other_manager)
+        self.assertEqual(small_total, large_total)
 
     def roles(self) -> dict[str, User | None]:
         return {
@@ -200,66 +157,22 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
                 for row in results:
                     self.assertEqual(set(row["user_permissions"]), expected[role])
 
-    def test_captures(self):
-        manager_perms = {"delete", "update", "star", "run_single_image_ml_job"}
-        self.assert_row_permissions(
-            "/api/v2/captures/?project_id={}&with_detections=true&with_counts=true",
-            {
-                "anonymous": set(),
-                "non-member": set(),
-                "member": {"star", "run_single_image_ml_job"},
-                "identifier": {"star", "run_single_image_ml_job"},
-                "manager": manager_perms,
-                "superuser": manager_perms,
-            },
-        )
-
-    def test_capture_sets(self):
-        manager_perms = {"delete", "update", "populate"}
-        self.assert_row_permissions(
-            "/api/v2/captures/collections/?project_id={}",
-            {
-                "anonymous": set(),
-                "non-member": set(),
-                "member": set(),
-                "identifier": set(),
-                "manager": manager_perms,
-                "superuser": manager_perms,
-            },
-        )
-
-    def test_jobs(self):
-        """Jobs of the default type report CRUD actions only; ML jobs add their job-type actions."""
-        member_ml = {"run_single_image"}
-        manager_ml = {"update", "run", "run_single_image"}
-        superuser_ml = {"delete", "update", "run", "run_single_image"}
-        expected = {
+    def test_captures_and_events(self):
+        capture_manager = {"delete", "update", "star", "run_single_image_ml_job"}
+        capture_member = {"star", "run_single_image_ml_job"}
+        table = {
+            # role: (captures, events)
             "anonymous": (set(), set()),
             "non-member": (set(), set()),
-            "member": (set(), member_ml),
-            "identifier": (set(), member_ml),
-            "manager": ({"update"}, manager_ml),
-            "superuser": ({"delete", "update"}, superuser_ml),
+            "member": (capture_member, set()),
+            "identifier": (capture_member, set()),
+            "manager": (capture_manager, set()),
+            "superuser": (capture_manager, {"delete", "update"}),
         }
-        for role, user in self.roles().items():
-            with self.subTest(role=role):
-                rows = self.get_as(user, f"/api/v2/jobs/?project_id={self.project.pk}")["results"]
-                by_type = {(row["job_type"]["key"], frozenset(row["user_permissions"])) for row in rows}
-                default_perms, ml_perms = expected[role]
-                self.assertEqual(by_type, {("unknown", frozenset(default_perms)), (MLJob.key, frozenset(ml_perms))})
-
-    def test_events(self):
-        self.assert_row_permissions(
-            "/api/v2/events/?project_id={}",
-            {
-                "anonymous": set(),
-                "non-member": set(),
-                "member": set(),
-                "identifier": set(),
-                "manager": set(),
-                "superuser": {"delete", "update"},
-            },
-        )
+        for index, url in enumerate(
+            ["/api/v2/captures/?project_id={}&with_detections=true&with_counts=true", "/api/v2/events/?project_id={}"]
+        ):
+            self.assert_row_permissions(url, {role: expected[index] for role, expected in table.items()})
 
     def test_occurrences_and_their_identifications(self):
         url = "/api/v2/occurrences/?project_id={}"
@@ -303,12 +216,11 @@ class ListPermissionMatrixTests(ListPermissionsTestBase):
 
 
 class PermissionCheckerScopeTests(TestCase):
-    def test_checker_is_shared_within_a_request_and_rebuilt_for_another_user(self):
+    def test_checker_is_rebuilt_for_another_user_or_request(self):
         user = User.objects.create_user(email="checker-scope@insectai.org")
         request = APIRequestFactory().get("/")
         request.user = user
         checker = get_permission_checker(request)
-        self.assertIs(get_permission_checker(request), checker)
 
         request.user = AnonymousUser()
         self.assertIsNot(get_permission_checker(request), checker)

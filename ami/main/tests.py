@@ -53,6 +53,7 @@ from ami.tests.fixtures.main import (
     create_taxa,
     setup_test_project,
 )
+from ami.tests.fixtures.queries import no_query_cache
 from ami.tests.fixtures.storage import populate_bucket
 from ami.users.models import User
 from ami.users.roles import (
@@ -4157,15 +4158,28 @@ class TestOccurrenceDetailQueryCount(APITestCase):
         self.client.force_authenticate(user=self.user)
 
     def _detail_query_count(self, occurrence_id: int) -> int:
+        return self._detail_queries(occurrence_id, query_cache=True)[0]
+
+    def _detail_queries(self, occurrence_id: int, query_cache: bool = False) -> tuple[int, int]:
+        """Return (all queries, permission lookups) for one detail request.
+
+        The totals keep the query cache on, as these ceilings were set with it; with it off the total still
+        grows with detections. Permission lookups are counted with it off.
+        """
+        import contextlib
+
         from django.core.cache import caches
         from django.test.utils import CaptureQueriesContext
 
         url = f"/api/v2/occurrences/{occurrence_id}/?project_id={self.project.pk}"
         caches["default"].clear()
-        with CaptureQueriesContext(connection) as ctx:
+        cache_context = contextlib.nullcontext() if query_cache else no_query_cache()
+        with cache_context, CaptureQueriesContext(connection) as ctx:
             res = self.client.get(url)
         self.assertEqual(res.status_code, status.HTTP_200_OK)
-        return len(ctx.captured_queries)
+        sql = [q["sql"].lower() for q in ctx.captured_queries]
+        permission_tables = ("guardian_", "auth_permission", "auth_group")
+        return len(sql), len([q for q in sql if any(table in q for table in permission_tables)])
 
     def test_detail_query_count_is_bounded(self):
         """Detail endpoint query count must not scale with detections per occurrence."""
@@ -4200,6 +4214,8 @@ class TestOccurrenceDetailQueryCount(APITestCase):
         seed_classification = seed_detection.classifications.first()
         self.assertIsNotNone(seed_classification)
         source_image = seed_detection.source_image
+        # Every nested object shares one permission lookup per project; see #1430.
+        _, permission_queries_before = self._detail_queries(occurrence.pk)
 
         for i in range(8):
             det = Detection.objects.create(
@@ -4218,6 +4234,8 @@ class TestOccurrenceDetailQueryCount(APITestCase):
                     timestamp=datetime.datetime.now(),
                 )
 
+        _, permission_queries = self._detail_queries(occurrence.pk)
+        self.assertEqual(permission_queries, permission_queries_before, "permission lookups grew with detections")
         count = self._detail_query_count(occurrence.pk)
         self.assertLess(
             count,
@@ -7215,7 +7233,6 @@ class TestOccurrenceJobFilter(APITestCase):
         """The filter adds no queries of its own: one statement for the rows and one for the count,
         with no ids read into Python first and no query per occurrence. Cachalot is off so every
         query counts."""
-        from ami.tests.fixtures.queries import no_query_cache
 
         def filtered():
             return Occurrence.objects.filter(project=self.project).created_or_updated_by_job(self.job.pk)
