@@ -201,8 +201,19 @@ def detection_image_urls_from_prefetch(occurrence: Occurrence, limit: int | None
 # answer what the detail still shows, and serve the detections separately, one page at a time
 # or as a lean track. They follow the rules of the prefetch helpers above.
 
-# Large per-row arrays that no nested classification response shows.
+# Large per-row arrays of a classification that no nested response shows.
 _UNSERIALIZED_CLASSIFICATION_FIELDS = ("logits", "scores")
+
+
+def defer_unserialized_fields(qs: QuerySet, *relations: str) -> QuerySet:
+    """Leave the per-class arrays unloaded on a classification queryset and on the named related classifications.
+
+    ``relations`` are paths from the queryset's model to other classifications it selects, such as
+    ``"applied_to"``. A long track holds thousands of classifications, so loading these costs seconds.
+    """
+    prefixes = ("", *(f"{relation}__" for relation in relations))
+    return qs.defer(*(f"{prefix}{field}" for prefix in prefixes for field in _UNSERIALIZED_CLASSIFICATION_FIELDS))
+
 
 # The order of an occurrence's detections wherever they are paged or drawn as a path: capture
 # time, then id. Postgres sorts a missing timestamp last.
@@ -234,9 +245,8 @@ def prefetch_frame_classifications() -> Prefetch:
 
     return Prefetch(
         "classifications",
-        queryset=Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm").defer(
-            *_UNSERIALIZED_CLASSIFICATION_FIELDS,
-            *(f"applied_to__{field}" for field in _UNSERIALIZED_CLASSIFICATION_FIELDS),
+        queryset=defer_unserialized_fields(
+            Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm"), "applied_to"
         ),
     )
 
@@ -254,11 +264,9 @@ def best_predictions(occurrence_ids: typing.Sequence[int]) -> dict[int, Classifi
     with connection.cursor() as cursor:
         cursor.execute(_BEST_PREDICTION_SQL, [list(occurrence_ids)])
         best_ids = dict(cursor.fetchall())
-    classifications = (
-        Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm")
-        .defer(*_UNSERIALIZED_CLASSIFICATION_FIELDS)
-        .in_bulk(best_ids.values())
-    )
+    classifications = defer_unserialized_fields(
+        Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm"), "applied_to"
+    ).in_bulk(best_ids.values())
     return {occurrence_id: classifications[pk] for occurrence_id, pk in best_ids.items() if pk in classifications}
 
 
