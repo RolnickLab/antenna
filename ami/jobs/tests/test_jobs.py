@@ -1780,9 +1780,11 @@ class TestJobChoices(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual([row["name"] for row in response.json()["results"]], ["Newest", "Failed", "Oldest"])
 
-    def test_a_project_is_required(self):
+    def test_a_project_is_required_and_must_exist(self):
         response = self.client.get("/api/v2/jobs/choices/")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        response = self.client.get("/api/v2/jobs/choices/?project_id=999999")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_jobs_in_a_draft_project_are_listed_for_members_only(self):
         draft_project = Project.objects.create(name="Draft job picker project", owner=self.user, draft=True)
@@ -1799,9 +1801,10 @@ class TestJobChoices(APITestCase):
         """No per-job work: listing eight jobs runs the same queries as listing three, for a member
         whose permissions would otherwise be resolved on every row. Cachalot is off so every query
         counts."""
-        from cachalot.api import cachalot_disabled
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
+
+        from ami.tests.fixtures.queries import no_query_cache
 
         self.client.force_authenticate(self.user)  # The owner is a member of their project.
 
@@ -1811,17 +1814,12 @@ class TestJobChoices(APITestCase):
             self.assertEqual(response.status_code, status.HTTP_200_OK)
             return len(response.json()["results"]), len(queries.captured_queries)
 
-        disabled = cachalot_disabled()
-        disabled.__enter__()
-        try:
+        with no_query_cache():
             three_rows, three_rows_queries = list_choices()
             Job.objects.bulk_create(
                 Job(project=self.project, name=f"More {index}", job_type_key=MLJob.key) for index in range(5)
             )
             eight_rows, eight_rows_queries = list_choices()
-        finally:
-            # cachalot_disabled() does not restore itself when the block raises.
-            disabled.__exit__(None, None, None)
         self.assertEqual((three_rows, eight_rows), (3, 8))
         self.assertEqual(eight_rows_queries, three_rows_queries)
 
