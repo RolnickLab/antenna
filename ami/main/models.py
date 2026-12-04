@@ -17,19 +17,18 @@ from django.contrib.auth.models import AbstractUser, AnonymousUser
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
-from django.db import IntegrityError, models
+from django.db import IntegrityError, models, transaction
 from django.db.models import Q
 from django.db.models.fields.files import ImageFieldFile
 from django.db.models.functions import Coalesce
 from django.template.defaultfilters import filesizeformat
 from django.utils import timezone
-from guardian.shortcuts import get_perms
 from rest_framework.request import Request
 
 import ami.tasks
 import ami.utils
 from ami.base.fields import DateStringField
-from ami.base.models import BaseModel, BaseQuerySet
+from ami.base.models import BaseModel, BaseQuerySet, project_perms
 from ami.main import charts
 
 # These models and enums must be re-exported so that they are referenced as
@@ -1087,6 +1086,20 @@ def update_calculated_fields_for_events(
     return to_update
 
 
+def update_calculated_fields_for_sessions_and_stations(event_ids: typing.Iterable[int | None]) -> None:
+    """Refresh the cached counts of these sessions and of the stations they belong to.
+
+    Call once after occurrences are created, merged or split, which neither the occurrence nor the
+    detection saves do. The station refresh scans each whole station, so call it from a background job.
+    """
+    pks = sorted({pk for pk in event_ids if pk is not None})
+    if not pks:
+        return
+    update_calculated_fields_for_events(pks=pks)
+    for deployment in Deployment.objects.filter(events__pk__in=pks).distinct():
+        deployment.update_calculated_fields(save=True)
+
+
 def audit_event_lengths(deployment: Deployment):
     logger.info("Checking for unusual event durations")
 
@@ -1294,6 +1307,8 @@ def _group_images_into_events_locked(
         f"Done grouping {len(image_timestamps)} captures into {len(events)} events " f"for deployment {deployment}"
     )
 
+    occurrences_split_count = _split_occurrences_at_session_boundaries(job, touched_event_pks)
+
     # Realign Occurrence.event_id with each occurrence's detections' current
     # source_image.event_id. Occurrences are bound to an event once at creation
     # time (Detection.associate_new_occurrence and Pipeline.save_results both
@@ -1374,6 +1389,7 @@ def _group_images_into_events_locked(
             "Events created": events_created_count,
             "Events touched": len(touched_event_pks),
             "Empty events deleted": events_deleted_empty,
+            "Occurrences split at a session boundary": occurrences_split_count,
             "Duplicate timestamps": duplicate_timestamp_count,
             "Ungrouped captures": ungrouped_captures_count,
             "Captures missing timestamp": no_timestamp_captures_count,
@@ -1384,6 +1400,62 @@ def _group_images_into_events_locked(
         job.save()
 
     return events
+
+
+def _split_occurrences_at_session_boundaries(job: "Job | None", event_pks: set[int]) -> int:
+    """Split every occurrence whose detections now span several sessions, among the sessions a regroup touched.
+
+    An occurrence is expected to belong to one session, so a regroup that draws a session
+    boundary through it leaves one piece per session. Tracking is what merges detections of several
+    captures into one occurrence, so when no detection of these sessions has a tracking link the search is
+    skipped after one indexed query; an occurrence grouped some other way, with no links, is then not split.
+    The search itself reads every occurrence of the touched sessions. Returns how many occurrences were split.
+    """
+    from ami.ml.post_processing.tracking.sessions import lock_sessions, split_at_session_boundaries
+
+    if not Detection.objects.filter(source_image__event_id__in=event_pks, next_detection__isnull=False).exists():
+        return 0
+
+    def find_spanning_ids() -> list[int]:
+        capture_ids = list(SourceImage.objects.filter(event_id__in=event_pks).values_list("pk", flat=True))
+        touched_occurrence_ids = list(
+            Detection.objects.filter(source_image_id__in=capture_ids, occurrence__isnull=False)
+            .values_list("occurrence_id", flat=True)
+            .distinct()
+        )
+        return list(
+            Detection.objects.valid()
+            .filter(occurrence_id__in=touched_occurrence_ids)
+            .values("occurrence_id")
+            .annotate(sessions=models.Count("source_image__event", distinct=True))
+            .filter(sessions__gt=1)
+            .values_list("occurrence_id", flat=True)
+        )
+
+    candidate_ids = find_spanning_ids()
+    if not candidate_ids:
+        return 0
+    split_count = 0
+    # Holding the sessions' locks while the occurrences are found and split makes a tracking run
+    # on one of these sessions finish first, or wait for the split.
+    with transaction.atomic():
+        lock_sessions(
+            list(
+                SourceImage.objects.filter(detections__occurrence_id__in=candidate_ids)
+                .values_list("event_id", flat=True)
+                .distinct()
+            )
+        )
+        for occurrence in Occurrence.objects.filter(pk__in=find_spanning_ids()).order_by("pk"):
+            pieces = split_at_session_boundaries(occurrence)
+            if not pieces:
+                continue
+            split_count += 1
+            (job.logger if job else logger).info(
+                f"Split occurrence {occurrence.pk} at a session boundary; "
+                f"new occurrence(s) {[piece.pk for piece in pieces]} hold the later sessions."
+            )
+    return split_count
 
 
 def deployment_events_need_update(deployment: Deployment) -> bool:
@@ -1921,7 +1993,7 @@ class SourceImage(BaseModel):
             return []
 
         custom_perms = set()
-        perms = get_perms(user, project)
+        perms = project_perms(user, project)
         for perm in perms:
             # permissions are in the format "action_modelname"
             if perm.endswith("_sourceimage"):
@@ -2388,6 +2460,18 @@ class Classification(BaseModel):
                 name="cls_algorithm_result_idx",
                 condition=models.Q(algorithm_result__isnull=False),
             ),
+            # Finds each detection's best classification (terminal first, then highest score, then
+            # newest) with an index-only scan. The occurrence list's live label agreement and the
+            # tracking task use this order.
+            models.Index(
+                models.F("detection"),
+                models.F("terminal").desc(),
+                models.F("score").desc(nulls_last=True),
+                models.F("created_at").desc(),
+                models.F("id").desc(),
+                include=["taxon"],
+                name="cls_best_label_idx",
+            ),
         ]
 
     def __str__(self) -> str:
@@ -2575,6 +2659,15 @@ class Detection(BaseModel):
     )
 
     similarity_vector = models.JSONField(null=True, blank=True)
+
+    next_detection = models.OneToOneField(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="previous_detection",
+        help_text="The detection that follows this one in the tracking sequence.",
+    )
 
     # For type hints
     classifications: models.QuerySet["Classification"]
