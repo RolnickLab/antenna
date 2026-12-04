@@ -849,7 +849,7 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.HISTORY_TRACKING_MERGED]: 'Occurrences merged in',
   [STRING.HISTORY_TRACKING_UNPROCESSED]: 'Captures not processed',
   [STRING.HISTORY_TRACKING_UNPROCESSED_VALUE]:
-    '{{count}} capture(s) of this session were not processed when it was tracked, so they are not in this track.',
+    '{{count}} capture(s) of this session were not processed when it was tracked. Re-run tracking with force after they are processed to add them.',
   [STRING.HISTORY_TRACKING_MOVEMENT]: 'Movement per step',
   [STRING.HISTORY_TRACKING_MOVEMENT_VALUE]:
     '{{distance}} of the image diagonal',

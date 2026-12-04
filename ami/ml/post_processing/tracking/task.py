@@ -184,7 +184,7 @@ def plan_session_links(
     if unprocessed:
         logger.warning(
             f"Session {event.pk} has {unprocessed} capture(s) that are not processed yet. They were left out, "
-            "and detections were linked across them."
+            "and detections were linked across them. Re-run tracking with force after they are processed to add them."
         )
     detections = session_detections(source_images, config.detection_algorithm_id)
     if not detections:
