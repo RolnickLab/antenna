@@ -13,7 +13,7 @@ import {
   convertDetectionInfo,
   OccurrenceDetails as Occurrence,
 } from 'data-services/models/occurrence-details'
-import { ChevronLeftIcon, ChevronRightIcon, SearchIcon } from 'lucide-react'
+import { SearchIcon } from 'lucide-react'
 import {
   BasicTooltip,
   Box,
@@ -24,7 +24,7 @@ import {
   InfoBlockFieldValue,
   Tabs,
 } from 'nova-ui-kit'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Helmet } from 'react-helmet-async'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { APP_ROUTES } from 'utils/constants'
@@ -71,28 +71,15 @@ export const OccurrenceDetails = ({
   })
   const canUpdate = occurrence.userPermissions.includes(UserPermission.Update)
 
-  const [detectionsPage, setDetectionsPage] = useState(0)
-  // A dialog can show another occurrence in the same component; start it on its first page.
-  // Keep the last known count while a page loads or fails, so the pager stays and a reader can go back.
-  const knownTotal = useRef(0)
-  useEffect(() => {
-    setDetectionsPage(0)
-    knownTotal.current = 0
-  }, [occurrence.id])
+  // The first page of the occurrence's detections; the film strip will page through the rest.
   const {
     detections,
     total: detectionsTotal,
     error: detectionsError,
   } = useOccurrenceDetections({
     occurrenceId: occurrence.id,
-    page: detectionsPage,
     projectId,
   })
-  if (detectionsTotal) {
-    knownTotal.current = detectionsTotal
-  }
-  const shownTotal = detectionsTotal || knownTotal.current
-  const detectionsPageCount = Math.ceil(shownTotal / DETECTIONS_PER_PAGE)
 
   const blueprintItems = useMemo(
     () =>
@@ -317,41 +304,13 @@ export const OccurrenceDetails = ({
         <div className={styles.blueprintWrapper}>
           <div className={styles.blueprintContainer}>
             <BlueprintCollection showLicenseInfo={blueprintItems.length > 0}>
-              {detectionsPageCount > 1 ? (
-                <div className="flex items-center justify-between gap-1 pb-2">
-                  <span className="body-small text-muted-foreground">
-                    {translate(STRING.TRACK_FRAMES_RANGE, {
-                      start: detectionsPage * DETECTIONS_PER_PAGE + 1,
-                      end: Math.min(
-                        (detectionsPage + 1) * DETECTIONS_PER_PAGE,
-                        shownTotal
-                      ),
-                      total: shownTotal,
-                    })}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      aria-label={translate(STRING.TRACK_FRAMES_PAGE_EARLIER)}
-                      disabled={detectionsPage === 0}
-                      onClick={() => setDetectionsPage(detectionsPage - 1)}
-                      size="icon"
-                      title={translate(STRING.TRACK_FRAMES_PAGE_EARLIER)}
-                      variant="ghost"
-                    >
-                      <ChevronLeftIcon className="w-4 h-4" />
-                    </Button>
-                    <Button
-                      aria-label={translate(STRING.TRACK_FRAMES_PAGE_LATER)}
-                      disabled={detectionsPage >= detectionsPageCount - 1}
-                      onClick={() => setDetectionsPage(detectionsPage + 1)}
-                      size="icon"
-                      title={translate(STRING.TRACK_FRAMES_PAGE_LATER)}
-                      variant="ghost"
-                    >
-                      <ChevronRightIcon className="w-4 h-4" />
-                    </Button>
-                  </div>
-                </div>
+              {detectionsTotal > DETECTIONS_PER_PAGE ? (
+                <span className="body-small text-muted-foreground pb-2">
+                  {translate(STRING.DETECTIONS_FIRST_PAGE, {
+                    count: DETECTIONS_PER_PAGE,
+                    total: detectionsTotal,
+                  })}
+                </span>
               ) : null}
               {detectionsError ? (
                 <ErrorState compact error={detectionsError} />

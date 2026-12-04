@@ -1,20 +1,19 @@
 import { API_ROUTES, API_URL } from 'data-services/constants'
 import { useAuthorizedQuery } from '../auth/useAuthorizedQuery'
 
-/** How many detections one page of an occurrence's detections holds. */
+/** How many of an occurrence's detections the detail page loads. */
 export const DETECTIONS_PER_PAGE = 20
 
 /**
- * One page of an occurrence's detections, in capture order, each with its capture and
- * classifications. The occurrence detail does not list them, so a long track opens fast.
+ * The first page of an occurrence's detections, in capture order, each with its capture and
+ * classifications, and the total count. The occurrence detail does not list them, so a long
+ * track opens fast.
  */
 export const useOccurrenceDetections = ({
   occurrenceId,
-  page,
   projectId,
 }: {
   occurrenceId: string
-  page: number
   projectId?: string
 }): {
   detections?: any[]
@@ -25,7 +24,6 @@ export const useOccurrenceDetections = ({
   const params = new URLSearchParams({
     occurrence: occurrenceId,
     limit: `${DETECTIONS_PER_PAGE}`,
-    offset: `${page * DETECTIONS_PER_PAGE}`,
   })
   if (projectId) {
     params.set('project_id', projectId)
@@ -35,7 +33,7 @@ export const useOccurrenceDetections = ({
     results: any[]
   }>({
     enabled: !!projectId,
-    queryKey: [API_ROUTES.DETECTIONS, occurrenceId, page],
+    queryKey: [API_ROUTES.DETECTIONS, occurrenceId],
     url: `${API_URL}/${API_ROUTES.DETECTIONS}/?${params}`,
   })
 
