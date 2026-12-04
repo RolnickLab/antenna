@@ -4294,29 +4294,49 @@ class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):
             detection_image_urls_from_prefetch(occurrence)
 
     def test_list_previews_match_the_prefetch_helpers(self):
-        """The list's database previews pick the same cover image and best prediction as the detail prefetch."""
+        """The list's database previews pick the same cover image and best prediction as the prefetch helpers.
+
+        The cover is the first detection with an image by (``frame_num``, ``timestamp``, pk), so it is
+        compared with a prefetch in that order. One occurrence's first detection loses its image and two
+        new detections tie with it on frame and timestamp, so the lower pk must decide the cover.
+        """
+        from ami.main.models import get_media_url
         from ami.main.models_future.occurrences import (
+            _detections_prefetch,
             attach_list_previews,
             best_prediction_from_prefetch,
             detection_image_urls_from_prefetch,
             list_previews,
-            prefetch_detections_for_detail,
         )
 
         occurrences = list(Occurrence.objects.filter(project=self.project).order_by("pk"))
+        first = occurrences[0].detections.order_by("frame_num", "timestamp", "pk").first()
+        assert first is not None
+        Detection.objects.filter(pk=first.pk).update(path=None)
+        tied = {
+            "source_image": first.source_image,
+            "occurrence": occurrences[0],
+            "frame_num": first.frame_num,
+            "timestamp": first.timestamp,
+            "bbox": [10, 10, 20, 20],
+        }
+        winner = Detection.objects.create(**tied, path="detections/tied_lower_pk.jpg")
+        Detection.objects.create(**tied, path="detections/tied_higher_pk.jpg")
+
         attach_list_previews(occurrences)
         prefetched = {
             o.pk: o
             for o in Occurrence.objects.filter(pk__in=[o.pk for o in occurrences]).prefetch_related(
-                prefetch_detections_for_detail()
+                _detections_prefetch(ordering=("frame_num", "timestamp", "pk"), with_source_image=False)
             )
         }
         for occurrence in occurrences:
             expected = prefetched[occurrence.pk]
-            self.assertEqual(list_previews(occurrence).best_prediction, best_prediction_from_prefetch(expected))
-            # The detail prefetch orders detections newest first, so only compare whether a cover exists.
-            has_cover = list_previews(occurrence).cover_image_path is not None
-            self.assertEqual(has_cover, bool(detection_image_urls_from_prefetch(expected)))
+            previews = list_previews(occurrence)
+            self.assertEqual(previews.best_prediction, best_prediction_from_prefetch(expected))
+            cover = [get_media_url(previews.cover_image_path)] if previews.cover_image_path else []
+            self.assertEqual(cover, detection_image_urls_from_prefetch(expected, limit=1))
+        self.assertEqual(list_previews(occurrences[0]).cover_image_path, winner.path)
 
     def test_list_previews_raise_when_not_attached(self):
         from ami.main.models_future.occurrences import list_previews
