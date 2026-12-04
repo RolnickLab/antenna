@@ -73,6 +73,31 @@ def lca_rank_between(a: TaxonTuple, b: TaxonTuple) -> TaxonRank | None:
     return deepest
 
 
+# Large per-row columns that nested API responses never show, keyed by model name. Long tracks
+# hold thousands of detections and classifications, so loading these costs seconds.
+_UNSERIALIZED_FIELDS: dict[str, tuple[str, ...]] = {
+    "classification": ("logits", "scores"),
+    "detection": ("similarity_vector",),
+}
+
+
+def defer_unserialized_fields(qs: QuerySet, *relations: str) -> QuerySet:
+    """Skip loading the large columns that nested API responses never show.
+
+    The per-class ``logits`` and ``scores`` arrays of a classification and the
+    ``similarity_vector`` of a detection are deferred on the queryset's own model and on
+    each named ``select_related`` relation, for example ``"applied_to"``. Endpoints that do
+    return these columns, such as the full classification detail, must not use this.
+    """
+    fields = list(_UNSERIALIZED_FIELDS.get(qs.model._meta.model_name, ()))
+    for relation in relations:
+        model = qs.model
+        for part in relation.split("__"):
+            model = model._meta.get_field(part).related_model
+        fields += [f"{relation}__{field}" for field in _UNSERIALIZED_FIELDS.get(model._meta.model_name, ())]
+    return qs.defer(*fields)
+
+
 def _detections_prefetch(*, ordering: tuple[str, ...], with_source_image: bool) -> Prefetch:
     # We need to do a function level import here to avoid a circular import,
     # since ami.main.models imports this module.
@@ -199,20 +224,6 @@ def detection_image_urls_from_prefetch(occurrence: Occurrence, limit: int | None
 # The occurrence detail leaves its detections out, so a long track opens fast. These helpers
 # answer what the detail still shows, and serve the detections separately, one page at a time
 # or as a lean track. They follow the rules of the prefetch helpers above.
-
-# Large per-row arrays of a classification that no nested response shows.
-_UNSERIALIZED_CLASSIFICATION_FIELDS = ("logits", "scores")
-
-
-def defer_unserialized_fields(qs: QuerySet, *relations: str) -> QuerySet:
-    """Leave the per-class arrays unloaded on a classification queryset and on the named related classifications.
-
-    ``relations`` are paths from the queryset's model to other classifications it selects, such as
-    ``"applied_to"``. A long track holds thousands of classifications, so loading these costs seconds.
-    """
-    prefixes = ("", *(f"{relation}__" for relation in relations))
-    return qs.defer(*(f"{prefix}{field}" for prefix in prefixes for field in _UNSERIALIZED_CLASSIFICATION_FIELDS))
-
 
 # The order of an occurrence's detections wherever they are paged or drawn as a path: capture
 # time, then id. Postgres sorts a missing timestamp last.

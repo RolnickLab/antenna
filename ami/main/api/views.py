@@ -39,6 +39,7 @@ from ami.main.api.serializers import TagSerializer
 from ami.main.models_future.identifications import create_identifications_batch, resolve_occurrences
 from ami.main.models_future.occurrences import (
     DETECTION_TRACK_ORDER,
+    defer_unserialized_fields,
     model_agreement_for_project,
     occurrence_track,
     prefetch_frame_classifications,
@@ -1233,7 +1234,7 @@ class DetectionViewSet(DefaultViewSet, ProjectMixin):
         if project:
             qs = qs.filter(source_image__project=project)
         if self._occurrence_frames():
-            qs = qs.prefetch_related(prefetch_frame_classifications()).defer("similarity_vector")
+            qs = defer_unserialized_fields(qs.prefetch_related(prefetch_frame_classifications()))
             if not self.request.query_params.get("ordering"):
                 qs = qs.order_by(*DETECTION_TRACK_ORDER)
         return qs
