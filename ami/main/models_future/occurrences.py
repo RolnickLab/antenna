@@ -875,12 +875,12 @@ class Occurrence(BaseModel):
                 save=True,
             )
 
-        if self.determination and not self.determination_score:
+        if self.determination and self.determination_score is None:
             # This may happen for legacy occurrences that were created
             # before the determination_score field was added
             # @TODO remove
             self.determination_score = self.get_determination_score()
-            if not self.determination_score:
+            if self.determination_score is None:
                 logger.warning(f"Could not determine score for {self}")
             else:
                 self.save(update_determination=False)
