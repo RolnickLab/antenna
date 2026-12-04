@@ -937,31 +937,36 @@ def update_occurrence_determination(
     if hasattr(occurrence, "best_identification"):
         del occurrence.best_identification
 
-    current_determination = (
-        current_determination
-        or Occurrence.objects.select_related("determination")
-        .values("determination")
-        .get(pk=occurrence.pk)["determination"]
+    # Compare by id: the database lookup returns an id, while callers pass a Taxon.
+    # Comparing a Taxon to an id always reports a change and saves the occurrence again.
+    current_determination_id = (
+        current_determination.pk
+        if current_determination
+        else Occurrence.objects.values_list("determination_id", flat=True).get(pk=occurrence.pk)
     )
     new_determination = None
     new_score = None
 
-    # Pick the winner first and compare each cached field to it separately. The score
-    # can change while the taxon stays the same (class masking re-scores a classification
-    # without changing its winner), and a stale score hides the occurrence below the
-    # project's score threshold. See #1461.
     top_identification = occurrence.best_identification
-    if top_identification and top_identification.taxon:
-        new_determination = top_identification.taxon
-        new_score = top_identification.score
-    elif not top_identification:
+    if top_identification:
+        # A human identification wins, with its own fixed score. The default score
+        # filter checks this column, so a verified occurrence must not fall back to a
+        # low machine score and be hidden. The interface shows the machine score
+        # separately. See #1486.
+        if top_identification.taxon:
+            new_determination = top_identification.taxon
+            new_score = top_identification.score
+    else:
+        # A machine prediction wins. The score follows it even when the taxon is the
+        # same: class masking re-scores a classification without changing its winner,
+        # and a stale lower score hides the occurrence below the project's threshold.
         top_prediction = occurrence.best_prediction
         if top_prediction and top_prediction.taxon:
             new_determination = top_prediction.taxon
             new_score = top_prediction.score
 
-    if new_determination and new_determination != current_determination:
-        logger.debug(f"Changing det. of {occurrence} from {current_determination} to {new_determination}")
+    if new_determination and new_determination.pk != current_determination_id:
+        logger.debug(f"Changing det. of {occurrence} from {current_determination_id} to {new_determination}")
         occurrence.determination = new_determination
         needs_update = True
 

@@ -7923,11 +7923,18 @@ class TestOccurrenceDeterminationRefresh(TestCase):
         self.assertEqual(self.occurrence.determination_score, identification.score)
 
     def test_human_identification_with_the_same_taxon_sets_its_own_score(self):
-        """Confirming the machine's taxon still replaces the machine score with the
-        identification's score, the same as when the human picks a different taxon."""
+        """Confirming the machine's taxon gives the occurrence the identification's
+        score, the same as choosing a different taxon, and a later machine re-score
+        does not move it. A verified occurrence is never hidden by the default score
+        filter because of a low machine score. See #1486."""
         user = User.objects.create_user(email="identifier@insectai.org")  # type: ignore
         identification = Identification.objects.create(occurrence=self.occurrence, user=user, taxon=self.taxon_a)
 
         self.occurrence.refresh_from_db()
         self.assertEqual(self.occurrence.determination, self.taxon_a)
+        self.assertEqual(self.occurrence.determination_score, identification.score)
+
+        self._rescore(self.taxon_a, 0.55)
+
+        self.assertFalse(self._refresh())
         self.assertEqual(self.occurrence.determination_score, identification.score)

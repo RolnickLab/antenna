@@ -22,6 +22,7 @@ from django.test.utils import CaptureQueriesContext
 from ami.main.models import (
     Classification,
     Detection,
+    Identification,
     Occurrence,
     SourceImage,
     SourceImageCollection,
@@ -34,6 +35,7 @@ from ami.ml.models import Algorithm, AlgorithmCategoryMap, AlgorithmResult
 from ami.ml.models.algorithm import AlgorithmTaskType
 from ami.ml.post_processing.class_masking import ClassMaskingTask, make_classifications_filtered_by_taxa_list
 from ami.tests.fixtures.main import create_taxa, setup_test_project
+from ami.users.models import User
 
 
 def _softmax(logits: list[float]) -> list[float]:
@@ -531,13 +533,14 @@ class TestPostProcessingClassMasking(TestCase):
 
     # ----- changed-only occurrence count ----------------------------------
 
-    def test_occurrences_updated_counts_only_changed_determinations(self):
-        """``occurrences_updated`` counts only occurrences whose determination changed,
-        not every occurrence whose detection was touched.
+    def test_occurrences_updated_counts_changed_determinations_and_scores(self):
+        """``occurrences_updated`` counts occurrences whose determination or score
+        changed, not every occurrence whose detection was touched.
 
         occ1: original winner is index 2 (excluded) — masking flips determination to index 0.
-        occ2: original winner is index 0 (kept) — masking reassigns scores but determination stays index 0.
-        Only occ1 should count."""
+        occ2: original winner is index 0 (kept) — determination stays index 0, but its score rises.
+        occ3: like occ2, but pinned to a human identification, so nothing on it changes.
+        occ1 and occ2 count; occ3 does not."""
         taxa_list = TaxaList.objects.create(name="Changed-only count test")
         taxa_list.taxa.set(self.species_taxa[:2])  # excludes species_taxa[2] (index 2)
 
@@ -567,19 +570,30 @@ class TestPostProcessingClassMasking(TestCase):
         )
         occ2.save(update_determination=True)  # determination = species_taxa[0]
 
+        det3, occ3 = self._detection_with_occurrence()
+        clf3 = self._create_classification_with_logits(
+            det3, self.species_taxa[0], _softmax(logits_stays), logits_stays
+        )
+        identifier = User.objects.create_user(email="identifier@insectai.org")  # type: ignore[attr-defined]
+        Identification.objects.create(user=identifier, occurrence=occ3, taxon=self.species_taxa[0])
+        occ3.refresh_from_db()
+        pinned = (occ3.determination_id, occ3.determination_score)
+
         metrics = make_classifications_filtered_by_taxa_list(
-            classifications=Classification.objects.filter(pk__in=[clf1.pk, clf2.pk]),
+            classifications=Classification.objects.filter(pk__in=[clf1.pk, clf2.pk, clf3.pk]),
             taxa_list=taxa_list,
             algorithm=self.algorithm,
             new_algorithm=new_algorithm,
         )
 
-        self.assertEqual(metrics["classifications_masked"], 2, "Both classifications are modified by masking")
+        self.assertEqual(metrics["classifications_masked"], 3, "All three classifications are modified by masking")
         self.assertEqual(
             metrics["occurrences_updated"],
-            1,
-            "Only the occurrence whose determination changed (occ1) counts",
+            2,
+            "The taxon change (occ1) and the score-only change (occ2) count; the human-pinned occ3 does not",
         )
+        occ3.refresh_from_db()
+        self.assertEqual((occ3.determination_id, occ3.determination_score), pinned)
 
     def test_rescored_unchanged_winner_keeps_the_occurrence_visible(self):
         """When masking re-scores a classification without changing its winner, the
