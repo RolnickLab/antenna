@@ -317,6 +317,7 @@ export const Capture = ({
                 onSelectFrame={setActiveCaptureId}
                 showCrops={showPathCrops}
                 trail={trail}
+                zoom={scale}
               />
             ) : null}
             <CaptureDetections

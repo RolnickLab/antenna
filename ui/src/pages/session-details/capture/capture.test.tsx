@@ -4,6 +4,8 @@ import { createRef } from 'react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { ReactZoomPanPinchRef } from 'react-zoom-pan-pinch'
 import { Capture, CaptureDetections } from './capture'
+import { CaptureGhostTrail } from './capture-ghost-trail'
+import { buildTrail } from './ghost-trail'
 
 // The detail dialog pulls in the whole occurrence page, which these tests never open.
 // The real module reads Vite's import.meta, which Jest cannot compile.
@@ -175,5 +177,28 @@ describe('a link to one detection', () => {
     renderCapture([], '/sessions/1?capture=5&detection=999', '4')
 
     expect(screen.queryByText(/from the link/)).not.toBeInTheDocument()
+  })
+})
+
+describe('path labels at a zoom', () => {
+  test('are scaled by the inverse of the zoom, so they keep one on-screen size', () => {
+    const path = [0, 1, 2].map((index) => ({
+      bbox: [10 + index * 40, 10, 40 + index * 40, 40],
+      captureHeight: 200,
+      captureId: `c${index}`,
+      captureWidth: 300,
+      detectionId: `d${index}`,
+      timestamp: new Date(2026, 8, 1, 22, index),
+    }))
+    const { container } = render(
+      <CaptureGhostTrail
+        onSelectFrame={jest.fn()}
+        trail={buildTrail(path, 'c1')}
+        zoom={4}
+      />
+    )
+    const layer = container.firstElementChild as HTMLElement
+
+    expect(layer.style.getPropertyValue('--label-scale')).toBe('0.25')
   })
 })

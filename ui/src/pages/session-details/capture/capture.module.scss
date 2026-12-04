@@ -36,7 +36,11 @@
 // button, which clips its contents to hold the crop and is often narrower than this text.
 .ghostGap {
   position: absolute;
-  transform: translate(-50%, 3px);
+  // The layer sets --label-scale to the inverse of the zoom, so a label keeps one
+  // on-screen size instead of growing over the image. Scaling from the anchor point
+  // keeps it centred under its box.
+  transform: scale(var(--label-scale, 1)) translate(-50%, 3px);
+  transform-origin: 0 0;
   padding: 0 4px;
   border-radius: 3px;
   background: rgba(0, 0, 0, 0.62);

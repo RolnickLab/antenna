@@ -1,6 +1,12 @@
 import classNames from 'classnames'
 import { Tooltip } from 'nova-ui-kit'
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  CSSProperties,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { getFormatedTimeString } from 'utils/date/getFormatedTimeString/getFormatedTimeString'
 import { STRING, translate } from 'utils/language'
 import styles from './capture.module.scss'
@@ -173,11 +179,14 @@ export const CaptureGhostTrail = ({
   onSelectFrame,
   showCrops,
   trail,
+  zoom = 1,
 }: {
   /** Steps the viewer to the frame a ghost box was measured in, keeping the selection. */
   onSelectFrame: (captureId: string) => void
   showCrops?: boolean
   trail: Trail
+  /** The capture's zoom factor. Labels are scaled by its inverse to keep one on-screen size. */
+  zoom?: number
 }) => {
   const [hovered, setHovered] = useState<string>()
   // A crop can be offered by the API and still be missing from storage. Falling back to
@@ -219,20 +228,24 @@ export const CaptureGhostTrail = ({
         const text = gapLabel(ghost)
 
         return text
-          ? [{ id: ghost.id, rect: getLabelRect(ghost, text, size) }]
+          ? [{ id: ghost.id, rect: getLabelRect(ghost, text, size, zoom) }]
           : []
       })
     const blocked =
       trail.rest && restSummaryText
-        ? [getLabelRect(trail.rest, restSummaryText, size)]
+        ? [getLabelRect(trail.rest, restSummaryText, size, zoom)]
         : []
 
     return placeLabels(candidates, blocked)
-  }, [trail, restSummaryText, size])
+  }, [trail, restSummaryText, size, zoom])
 
   return (
     <>
-      <div className={styles.ghostFrames} ref={layerRef}>
+      <div
+        className={styles.ghostFrames}
+        ref={layerRef}
+        style={{ '--label-scale': 1 / zoom } as CSSProperties}
+      >
         {trail.rest && restSummaryText ? (
           <RestBadge rest={trail.rest} summary={restSummaryText} />
         ) : null}

@@ -32,3 +32,27 @@ describe('placeLabels', () => {
     expect(shown.size).toBe(0)
   })
 })
+
+describe('getLabelRect at a zoom', () => {
+  it('shrinks the footprint by the zoom, since labels keep one on-screen size', () => {
+    const atOne = getLabelRect(box(10, 10), '+20 s', size)
+    const atFour = getLabelRect(box(10, 10), '+20 s', size, 4)
+
+    expect(atFour.width).toBeCloseTo(atOne.width / 4)
+    expect(atFour.height).toBeCloseTo(atOne.height / 4)
+    // Still centred under the same box.
+    expect(atFour.left + atFour.width / 2).toBeCloseTo(
+      atOne.left + atOne.width / 2
+    )
+  })
+
+  it('keeps two labels zoomed in that would overlap at full view', () => {
+    const labels = (zoom: number) => [
+      { id: 'a', rect: getLabelRect(box(10, 10), '+20 s', size, zoom) },
+      { id: 'b', rect: getLabelRect(box(13, 10), '+40 s', size, zoom) },
+    ]
+
+    expect([...placeLabels(labels(1))]).toEqual(['a'])
+    expect([...placeLabels(labels(4))]).toEqual(['a', 'b'])
+  })
+})
