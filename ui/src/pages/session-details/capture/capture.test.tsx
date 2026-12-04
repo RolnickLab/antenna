@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen } from '@testing-library/react'
 import { CaptureDetection } from 'data-services/models/capture'
 import { MemoryRouter } from 'react-router-dom'
 import { CaptureDetections } from './capture'
+import { CaptureGhostTrail } from './capture-ghost-trail'
+import { buildTrail } from './ghost-trail'
 
 // The detail dialog pulls in the whole occurrence page, which these tests never open.
 // The real module reads Vite's import.meta, which Jest cannot compile.
@@ -108,5 +110,28 @@ describe('detection panels on a capture', () => {
 
     expect(screen.getAllByText('Loose detection').length).toBeGreaterThan(0)
     expect(screen.getAllByText('0.80').length).toBeGreaterThan(0)
+  })
+})
+
+describe('path labels at a zoom', () => {
+  test('are scaled by the inverse of the zoom, so they keep one on-screen size', () => {
+    const path = [0, 1, 2].map((index) => ({
+      bbox: [10 + index * 40, 10, 40 + index * 40, 40],
+      captureHeight: 200,
+      captureId: `c${index}`,
+      captureWidth: 300,
+      detectionId: `d${index}`,
+      timestamp: new Date(2026, 8, 1, 22, index),
+    }))
+    const { container } = render(
+      <CaptureGhostTrail
+        onSelectFrame={jest.fn()}
+        trail={buildTrail(path, 'c1')}
+        zoom={4}
+      />
+    )
+    const layer = container.firstElementChild as HTMLElement
+
+    expect(layer.style.getPropertyValue('--label-scale')).toBe('0.25')
   })
 })

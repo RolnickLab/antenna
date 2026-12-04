@@ -12,18 +12,24 @@ const PADDING = 8
 const HEIGHT = 15
 const OFFSET = 3
 
-/** Where a label centred under a box, given in percent of the overlay, lands in pixels. */
+/**
+ * Where a label centred under a box, given in percent of the overlay, lands in pixels.
+ *
+ * Labels keep one on-screen size at every zoom, so their footprint in the overlay's own
+ * (unzoomed) pixels shrinks as the zoom grows. `zoom` is the capture's zoom factor.
+ */
 export const getLabelRect = (
   box: { height: number; width: number; x: number; y: number },
   text: string,
-  size: { height: number; width: number }
+  size: { height: number; width: number },
+  zoom = 1
 ): Rect => {
-  const width = text.length * CHAR_WIDTH + PADDING
+  const width = (text.length * CHAR_WIDTH + PADDING) / zoom
 
   return {
-    height: HEIGHT,
+    height: HEIGHT / zoom,
     left: ((box.x + box.width / 2) / 100) * size.width - width / 2,
-    top: ((box.y + box.height) / 100) * size.height + OFFSET,
+    top: ((box.y + box.height) / 100) * size.height + OFFSET / zoom,
     width,
   }
 }
