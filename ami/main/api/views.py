@@ -1527,7 +1527,7 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         if self.action in self.HISTORY_ACTIONS:
             return qs
         qs = qs.select_related(
-            "determination",
+            "determination__parent",
             "deployment",
             "event",
         )
