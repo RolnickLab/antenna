@@ -56,3 +56,12 @@ describe('getLabelRect at a zoom', () => {
     expect([...placeLabels(labels(4))]).toEqual(['a', 'b'])
   })
 })
+
+describe('getLabelRect offset', () => {
+  it('moves a label down by an on-screen offset, divided by the zoom', () => {
+    const near = getLabelRect(box(10, 10), '+20 s', size, 4)
+    const clear = getLabelRect(box(10, 10), '+20 s', size, 4, 10)
+
+    expect(clear.top - near.top).toBeCloseTo((10 - 3) / 4)
+  })
+})
