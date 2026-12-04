@@ -353,8 +353,10 @@ class TestIdentificationsAndMerges(_TrackingCase):
     """A run keeps the occurrences people identified, never joins two whose identifications disagree, and moves
     identifications onto the occurrence it keeps."""
 
-    def setUp(self) -> None:
-        self.user = UserFactory()
+    @classmethod
+    def setUpTestData(cls) -> None:
+        super().setUpTestData()
+        cls.user = UserFactory()
 
     def still_insect(self, captures_count: int = 3) -> tuple[Event, list[Occurrence]]:
         captures = create_session(self.deployment, [[BOX]] * captures_count, self.taxa[0])

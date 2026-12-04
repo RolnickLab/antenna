@@ -5,7 +5,15 @@ occurrence and a classification, which is the state a pipeline leaves behind bef
 """
 import datetime
 
-from ami.main.models import Classification, Deployment, Detection, Occurrence, SourceImage, Taxon
+from ami.main.models import (
+    Classification,
+    Deployment,
+    Detection,
+    Occurrence,
+    SourceImage,
+    Taxon,
+    group_images_into_events,
+)
 
 IMAGE_SIZE = (1000, 1000)
 
@@ -21,7 +29,7 @@ def create_session(
     """Create captures spaced ``interval_seconds`` apart and return them in time order.
 
     ``None`` leaves a capture unprocessed (no detection rows); an empty list gives it a null-bbox marker
-    row, as a processed capture with no insects has. The deployment groups the captures into sessions.
+    row, as a processed capture with no insects has. The captures are grouped into sessions as a regroup would.
     """
     start = start or datetime.datetime(2026, 7, 1, 22, 0, 0)
     captures: list[SourceImage] = []
@@ -36,7 +44,8 @@ def create_session(
             height=IMAGE_SIZE[1],
         )
         captures.append(capture)
-    deployment.save(update_calculated_fields=True, regroup_async=False)
+    # Grouping directly skips the deployment's other cached-field updates, which these tests do not read.
+    group_images_into_events(deployment)
     for capture, boxes in zip(captures, boxes_per_capture):
         capture.refresh_from_db()
         if boxes is None:
