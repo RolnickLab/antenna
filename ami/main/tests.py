@@ -55,6 +55,7 @@ from ami.tests.fixtures.main import (
     create_taxa,
     setup_test_project,
 )
+from ami.tests.fixtures.queries import no_query_cache
 from ami.tests.fixtures.storage import populate_bucket
 from ami.users.models import User
 from ami.users.roles import (
@@ -4274,7 +4275,7 @@ class TestCaptureDetailDetectionPrefetch(APITestCase):
 
         capture = SourceImage.objects.filter(deployment=self.deployment, detections__isnull=False).first()
         self.assertIsNotNone(capture)
-        with CaptureQueriesContext(connection) as ctx:
+        with no_query_cache(), CaptureQueriesContext(connection) as ctx:
             res = self.client.get(f"/api/v2/captures/{capture.pk}/?project_id={self.project.pk}")
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertTrue(res.json()["detections"], "expected the capture to have detections")
