@@ -30,6 +30,18 @@ describe('getTrackNavigation', () => {
     expect(navigation.last?.detectionId).toBe('d30')
   })
 
+  test('a capture holding two frames steps past both to the next capture', () => {
+    const twice = { ...frame(20, 'second'), captureId: 'c20' }
+    const navigation = getTrackNavigation({
+      captureDate: at(20),
+      captureId: 'c20',
+      path: [frame(10), frame(20), twice, frame(30)],
+    })
+
+    expect(navigation.previous?.detectionId).toBe('d10')
+    expect(navigation.next?.detectionId).toBe('d30')
+  })
+
   test('a capture the path skips steps to the nearest frame on either side', () => {
     const navigation = getTrackNavigation({
       captureDate: at(25),

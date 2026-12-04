@@ -18,9 +18,11 @@ export interface TrackNavigation {
 /**
  * Where a capture sits in an occurrence's path, and the frames the step buttons go to.
  *
- * The path is in path order: earliest first, undated frames last. On a capture that holds
- * a frame, previous and next step along that order. On a capture the path skips, they go
- * by time to the nearest dated frame on either side.
+ * The path is in path order: earliest first, undated frames last. The buttons step one
+ * capture at a time. On a capture that holds frames, previous and next go to the frames
+ * just before and after that capture's own, so a capture holding two detections of the
+ * occurrence is not a dead end. On a capture the path skips, they go by time to the
+ * nearest dated frame on either side.
  */
 export const getTrackNavigation = ({
   captureDate,
@@ -39,10 +41,15 @@ export const getTrackNavigation = ({
     : -1
 
   if (index >= 0) {
+    let lastOnCapture = index
+    while (path[lastOnCapture + 1]?.captureId === captureId) {
+      lastOnCapture++
+    }
+
     return {
       first,
       last,
-      next: path[index + 1],
+      next: path[lastOnCapture + 1],
       position: { kind: 'frame', index: index + 1 },
       previous: path[index - 1],
       total,
