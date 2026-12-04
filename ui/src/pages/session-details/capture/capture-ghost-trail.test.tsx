@@ -1,5 +1,6 @@
 import { render, screen } from '@testing-library/react'
 import { CaptureGhostTrail } from './capture-ghost-trail'
+import { getGhostFrame } from './ghost-frame'
 import { buildTrail } from './ghost-trail'
 
 // Lays the layer out at 900 x 600 when it is first observed, so labels have room and
@@ -37,7 +38,10 @@ test("a far box's time label is drawn stronger than the faded box itself", () =>
     />
   )
   const label = screen.getByText('+2 min')
-  const [box] = screen.getAllByRole('button', { name: /10:04/ })
+  // Named the way the component names it, so the test holds in any locale's clock.
+  const box = screen.getByRole('button', {
+    name: getGhostFrame(path[4], false).label,
+  })
 
   expect(Number(label.style.opacity)).toBeGreaterThan(Number(box.style.opacity))
 })
