@@ -208,6 +208,8 @@ _UNSERIALIZED_CLASSIFICATION_FIELDS = ("logits", "scores")
 # time, then id. Postgres sorts a missing timestamp last.
 DETECTION_TRACK_ORDER = ("timestamp", "pk")
 
+# The same rule as best_prediction_from_prefetch, in SQL. The best-label rule is written in several
+# places with different tiebreakers; see #1592 for making it one.
 _BEST_PREDICTION_SQL = """
     SELECT DISTINCT ON (occurrence_id) occurrence_id, id
     FROM (
@@ -265,7 +267,8 @@ def detection_image_urls(occurrence_id: int, limit: int | None) -> list[str]:
     from ami.main.models import Detection, get_media_url
 
     paths = (
-        Detection.objects.filter(occurrence_id=occurrence_id)
+        Detection.objects.valid()
+        .filter(occurrence_id=occurrence_id)
         .exclude(path=None)
         .order_by("-timestamp", "-pk")
         .values_list("path", flat=True)
@@ -282,7 +285,8 @@ def occurrence_track(occurrence_id: int) -> list[dict]:
     from ami.main.models import Detection, get_media_url
 
     rows = (
-        Detection.objects.filter(occurrence_id=occurrence_id)
+        Detection.objects.valid()
+        .filter(occurrence_id=occurrence_id)
         .order_by(*DETECTION_TRACK_ORDER)
         .values("id", "timestamp", "bbox", "path", "source_image_id", "source_image__width", "source_image__height")
     )

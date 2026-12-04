@@ -4292,6 +4292,30 @@ class TestOccurrenceDetailWithoutDetections(APITestCase):
             paged += [item["id"] for item in page["results"]]
         self.assertEqual(paged, expected)
 
+    def test_pages_stay_stable_when_an_order_is_requested(self):
+        """Detections with the same capture time keep their id order, so no row moves between pages."""
+        seed = self.occurrence.detections.order_by("pk").first()
+        Detection.objects.create(
+            source_image=seed.source_image,
+            occurrence=self.occurrence,
+            timestamp=seed.timestamp,
+            bbox=[30, 30, 40, 40],
+            path="detections/track_tie.jpg",
+        )
+        expected = list(
+            Detection.objects.filter(occurrence=self.occurrence)
+            .order_by("-timestamp", "pk")
+            .values_list("pk", flat=True)
+        )
+        paged: list[int] = []
+        for offset in range(0, len(expected), 2):
+            page = self._get(
+                f"/api/v2/detections/?project_id={self.project.pk}&occurrence={self.occurrence.pk}"
+                f"&ordering=-timestamp&limit=2&offset={offset}"
+            )
+            paged += [item["id"] for item in page["results"]]
+        self.assertEqual(paged, expected)
+
     def test_track_is_available_for_an_occurrence_the_defaults_hide(self):
         self.project.default_filters_score_threshold = 1.0
         self.project.save()

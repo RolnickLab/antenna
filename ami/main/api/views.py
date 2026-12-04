@@ -1237,6 +1237,15 @@ class DetectionViewSet(DefaultViewSet, ProjectMixin):
                 qs = qs.order_by(*DETECTION_TRACK_ORDER)
         return qs
 
+    def filter_queryset(self, queryset):
+        """Keep an occurrence's pages stable under any requested order, with the id as the last tiebreaker."""
+        queryset = super().filter_queryset(queryset)
+        if self._occurrence_frames() and self.request.query_params.get("ordering"):
+            order = list(queryset.query.order_by)
+            if not {"pk", "-pk", "id", "-id"} & set(map(str, order)):
+                queryset = queryset.order_by(*order, "pk")
+        return queryset
+
     @extend_schema(parameters=[project_id_doc_param])
     def list(self, request, *args, **kwargs):
         return super().list(request, *args, **kwargs)

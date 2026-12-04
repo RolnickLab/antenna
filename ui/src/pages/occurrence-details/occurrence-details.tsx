@@ -2,6 +2,7 @@ import {
   BlueprintCollection,
   BlueprintItem,
 } from 'components/blueprint-collection/blueprint-collection'
+import { ErrorState } from 'components/error-state/error-state'
 import { TaxonDetails } from 'components/taxon-details/taxon-details'
 import {
   DETECTIONS_PER_PAGE,
@@ -73,7 +74,11 @@ export const OccurrenceDetails = ({
   const [detectionsPage, setDetectionsPage] = useState(0)
   // A dialog can show another occurrence in the same component; start it on its first page.
   useEffect(() => setDetectionsPage(0), [occurrence.id])
-  const { detections, total: detectionsTotal } = useOccurrenceDetections({
+  const {
+    detections,
+    total: detectionsTotal,
+    error: detectionsError,
+  } = useOccurrenceDetections({
     occurrenceId: occurrence.id,
     page: detectionsPage,
     projectId,
@@ -338,6 +343,9 @@ export const OccurrenceDetails = ({
                     </Button>
                   </div>
                 </div>
+              ) : null}
+              {detectionsError ? (
+                <ErrorState compact error={detectionsError} />
               ) : null}
               {blueprintItems.map((item) => (
                 <BlueprintItem key={item.id} item={item} />
