@@ -4250,6 +4250,47 @@ class TestOccurrenceDetailQueryCount(APITestCase):
         )
 
 
+class TestCaptureDetailDetectionPrefetch(APITestCase):
+    """The capture detail in the session view must not load data its detections never show."""
+
+    def setUp(self):
+        self.project, self.deployment = setup_test_project()
+        create_taxa(self.project)
+        create_captures(deployment=self.deployment, num_nights=1, images_per_night=5)
+        create_occurrences(deployment=self.deployment, num=3, determination_score=0.9)
+        self.user = User.objects.create_user(email="capture-detail@insectai.org", is_staff=False, is_superuser=False)
+        self.client.force_authenticate(user=self.user)
+
+    def test_detection_prefetch_does_not_touch_classifications(self):
+        """The detection prefetch must not join or load classification rows.
+
+        The capture view shows each occurrence's stored score and links to the classifications
+        endpoint. A join from detections to every classification in their occurrences grows with
+        track length, and the per-class arrays are large, so neither may come back.
+        """
+        from django.test.utils import CaptureQueriesContext
+
+        capture = SourceImage.objects.filter(deployment=self.deployment, detections__isnull=False).first()
+        self.assertIsNotNone(capture)
+        with CaptureQueriesContext(connection) as ctx:
+            res = self.client.get(f"/api/v2/captures/{capture.pk}/?project_id={self.project.pk}")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertTrue(res.json()["detections"], "expected the capture to have detections")
+
+        detection_prefetches = [
+            q["sql"]
+            for q in ctx.captured_queries
+            if 'FROM "main_detection"' in q["sql"] and '"main_detection"."source_image_id" IN (' in q["sql"]
+        ]
+        self.assertTrue(detection_prefetches, "expected the capture view to prefetch its detections")
+        for sql in detection_prefetches:
+            self.assertNotIn("main_classification", sql)
+            self.assertNotIn('"main_detection"."similarity_vector"', sql)
+        for q in ctx.captured_queries:
+            self.assertNotIn('"main_classification"."logits"', q["sql"])
+            self.assertNotIn('"main_classification"."scores"', q["sql"])
+
+
 class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):
     """Helpers in `models_future/occurrences.py` must handle empty prefetch caches gracefully.
 

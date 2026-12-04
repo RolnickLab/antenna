@@ -73,9 +73,29 @@ def lca_rank_between(a: TaxonTuple, b: TaxonTuple) -> TaxonRank | None:
     return deepest
 
 
-# Large per-row arrays that no nested occurrence response shows. Long tracks hold thousands
-# of classifications, so loading these costs seconds.
-_UNSERIALIZED_CLASSIFICATION_FIELDS = ("logits", "scores")
+# Large per-row columns that nested API responses never show, keyed by model name. Long tracks
+# hold thousands of detections and classifications, so loading these costs seconds.
+_UNSERIALIZED_FIELDS: dict[str, tuple[str, ...]] = {
+    "classification": ("logits", "scores"),
+    "detection": ("similarity_vector",),
+}
+
+
+def defer_unserialized_fields(qs: QuerySet, *relations: str) -> QuerySet:
+    """Skip loading the large columns that nested API responses never show.
+
+    The per-class ``logits`` and ``scores`` arrays of a classification and the
+    ``similarity_vector`` of a detection are deferred on the queryset's own model and on
+    each named ``select_related`` relation, for example ``"applied_to"``. Endpoints that do
+    return these columns, such as the full classification detail, must not use this.
+    """
+    fields = list(_UNSERIALIZED_FIELDS.get(qs.model._meta.model_name, ()))
+    for relation in relations:
+        model = qs.model
+        for part in relation.split("__"):
+            model = model._meta.get_field(part).related_model
+        fields += [f"{relation}__{field}" for field in _UNSERIALIZED_FIELDS.get(model._meta.model_name, ())]
+    return qs.defer(*fields)
 
 
 def _detections_prefetch(*, ordering: tuple[str, ...], with_source_image: bool) -> Prefetch:
@@ -83,23 +103,20 @@ def _detections_prefetch(*, ordering: tuple[str, ...], with_source_image: bool) 
     # since ami.main.models imports this module.
     from ami.main.models import Classification, Detection
 
-    # Each detection's similarity vector is not shown in occurrence responses either.
-    qs = (
+    qs = defer_unserialized_fields(
         Detection.objects.prefetch_related(
             Prefetch(
                 "classifications",
                 # applied_to__algorithm: post-processed classifications (class masking,
                 # rank rollup) serialize their provenance parent; pull it here so the
                 # nested applied_to render doesn't issue a query per classification.
-                queryset=Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm").defer(
-                    *_UNSERIALIZED_CLASSIFICATION_FIELDS,
-                    *(f"applied_to__{field}" for field in _UNSERIALIZED_CLASSIFICATION_FIELDS),
+                queryset=defer_unserialized_fields(
+                    Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm"),
+                    "applied_to",
                 ),
             )
         )
-        .defer("similarity_vector")
-        .order_by(*ordering)
-    )
+    ).order_by(*ordering)
     if with_source_image:
         qs = qs.select_related("source_image")
     return Prefetch("detections", queryset=qs)
