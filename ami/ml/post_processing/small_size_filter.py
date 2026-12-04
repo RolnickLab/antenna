@@ -139,13 +139,12 @@ class SmallSizeFilterTask(BasePostProcessingTask):
 
                 self.logger.info(f"Updating {len(occcurrences_to_update)} occurrences")
                 for occ in occcurrences_to_update:
-                    # Count an occurrence only when flagging its detection actually
-                    # changes the determination. Re-saving recomputes it in place, so
-                    # an occurrence pinned to a human identification keeps its taxon
-                    # and must not inflate the metric.
-                    prev_determination_id = occ.determination_id
+                    # Count an occurrence only when flagging its detection changes its
+                    # determination or its score. An occurrence pinned to a human
+                    # identification keeps both, so it does not inflate the metric.
+                    prev = (occ.determination_id, occ.determination_score)
                     occ.save(update_determination=True)
-                    if occ.pk is not None and occ.determination_id != prev_determination_id:
+                    if occ.pk is not None and (occ.determination_id, occ.determination_score) != prev:
                         updated_occurrence_ids.add(occ.pk)
                 results.finish_batch(occcurrences_to_update)
             modified_occurrences = len(updated_occurrence_ids)
