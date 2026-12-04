@@ -5,6 +5,7 @@ export const API_ROUTES = {
   CAPTURE_SET_CHOICES: 'captures/collections/choices',
   CAPTURE_SETS: 'captures/collections',
   CAPTURES: 'captures',
+  DETECTIONS: 'detections',
   CLASSIFICATIONS: 'classifications',
   DEPLOYMENTS: 'deployments',
   DEVICE_CHOICES: 'deployments/devices/choices',
