@@ -12,6 +12,7 @@ def lowercase_emails(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
+
     dependencies = [
         ("users", "0002_user_image"),
     ]
