@@ -38,7 +38,7 @@ from ami.main.models import (
     update_calculated_fields_for_events,
     update_occurrence_determination,
 )
-from ami.main.models_future.classifications import arrays_to_store
+from ami.ml.classification_arrays import arrays_to_store, class_probabilities
 from ami.ml.exceptions import PipelineNotConfigured
 from ami.ml.models.algorithm import Algorithm, AlgorithmCategoryMap
 from ami.ml.schemas import (
@@ -684,6 +684,16 @@ def create_detections(
     return saved
 
 
+def reported_probabilities(classification_resp: ClassificationResponse) -> list[float]:
+    """
+    The per-class probabilities a processing service reported: its scores, or softmax(logits).
+
+    A service may send only logits. The scores are used when sent, so that the top score
+    matches the value the service reported and earlier runs saved.
+    """
+    return classification_resp.scores or class_probabilities(classification_resp.logits, None)
+
+
 def create_category_map_for_classification(
     classification_resp: ClassificationResponse,
     logger: logging.Logger = logger,
@@ -696,7 +706,7 @@ def create_category_map_for_classification(
 
     :return: The AlgorithmCategoryMap object
     """
-    labels = classification_resp.labels or list(map(str, range(len(classification_resp.scores))))
+    labels = classification_resp.labels or list(map(str, range(len(reported_probabilities(classification_resp)))))
     category_map_data = [
         {
             "label": label,
@@ -737,7 +747,8 @@ def get_or_create_taxon_for_classification(
 
     # Get top label from classification scores
     assert algorithm.category_map, f"No category map found for algorithm {algorithm}"
-    label_data: dict = algorithm.category_map.data[classification_resp.scores.index(max(classification_resp.scores))]
+    probs = reported_probabilities(classification_resp)
+    label_data: dict = algorithm.category_map.data[probs.index(max(probs))]
     returned_taxon_name = classification_resp.classification
     # @TODO standardize the Taxon search / lookup. See similar query in ml.models.algorithm.AlgorithmCategoryMap
     taxon = Taxon.objects.filter(
@@ -805,12 +816,13 @@ def create_classification(
     )
 
     scores, logits = arrays_to_store(classification_resp.scores, classification_resp.logits)
+    top_score = max(reported_probabilities(classification_resp))
 
     existing_classification = Classification.objects.filter(
         detection=detection,
         taxon=taxon,
         algorithm=classification_algo,
-        score=max(classification_resp.scores),
+        score=top_score,
     ).first()
 
     if existing_classification:
@@ -859,7 +871,7 @@ def create_classification(
             detection=detection,
             taxon=taxon,
             algorithm=classification_algo,
-            score=max(classification_resp.scores),
+            score=top_score,
             timestamp=classification_resp.timestamp or now(),
             logits=logits,
             scores=scores,

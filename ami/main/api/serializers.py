@@ -1161,11 +1161,11 @@ class ClassificationSerializer(DefaultSerializer):
     applied_to = ClassificationAppliedToSerializer(read_only=True)
     job = serializers.PrimaryKeyRelatedField(read_only=True, help_text="The job that wrote this classification.")
     scores = serializers.SerializerMethodField(
-        help_text="Probability per class: the stored scores, or softmax(logits) when only the logits are stored."
+        help_text="Probability per class: softmax(logits), or the stored scores for rows without logits."
     )
 
     def get_scores(self, obj: Classification) -> list[float] | None:
-        return obj.scores_or_softmax() or None
+        return obj.probabilities() or None
 
     class Meta:
         model = Classification

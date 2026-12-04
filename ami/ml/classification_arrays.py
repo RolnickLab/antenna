@@ -1,9 +1,14 @@
 """
-Which per-class arrays a classification stores, and how its scores are read back.
+Which per-class arrays a classification stores, and how its probabilities are read back.
 
-For a classifier with thousands of classes the ``scores`` and ``logits`` arrays are most of
-the database. Scores equal softmax(logits) for classifiers that report real logits, so only
-the logits are stored for them and the scores are recomputed on read.
+The logits are the primary per-class output. For a classifier with thousands of classes the
+``scores`` and ``logits`` arrays are most of the database, and scores equal softmax(logits)
+for classifiers that report real logits, so only the logits are stored for them. The
+``scores`` field remains for older rows without logits and is to be removed once those rows
+are brought up to date (see #1513).
+
+These are pure functions with no model dependency, so both the ``main`` models and the
+``ml`` ingestion and post-processing code can use them.
 """
 
 import typing
@@ -37,7 +42,7 @@ def arrays_to_store(
 
     - Logits that are a copy of the scores are left out: they are not logits.
     - Scores equal to softmax(logits), with the same top class, are left out, unless the
-      logits look like probabilities: ``probabilities()`` would then read them as such.
+      logits look like probabilities: ``class_probabilities()`` could not then tell them apart.
     - Otherwise both are kept, for example a model whose scores are calibrated.
     """
     scores, logits = scores or None, logits or None
@@ -56,10 +61,17 @@ def arrays_to_store(
     return scores, logits
 
 
-def probabilities(scores: list[float] | None, logits: list[float] | None) -> list[float]:
-    """The per-class probabilities: the stored scores, else softmax(logits), else empty."""
-    if scores:
-        return scores
+def class_probabilities(logits: list[float] | None, scores: list[float] | None) -> list[float]:
+    """The per-class probabilities, computed from the logits when there are logits.
+
+    - Real logits: softmax(logits). Stored scores are ignored, including calibrated ones.
+    - Logits that look like probabilities: used as they are, unless scores are also stored.
+      Both arrays are kept only when the two differ, so the stored scores are then used.
+    - No logits: the stored scores, which older rows and masked rows hold. Else empty.
+    """
     if logits:
-        return list(logits) if logits_are_probabilities(logits) else softmax(logits).tolist()
-    return []
+        if not logits_are_probabilities(logits):
+            return softmax(logits).tolist()
+        if not scores:
+            return list(logits)
+    return list(scores) if scores else []

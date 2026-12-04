@@ -133,7 +133,10 @@ class ClassificationResponse(pydantic.BaseModel):
     )
     scores: list[float] = pydantic.Field(
         default=[],
-        description="The probability per class label, in category-map order, most commonly the softmax output.",
+        description=(
+            "The probability per class label, in category-map order, most commonly the softmax output. "
+            "Optional when logits are sent: Antenna then computes softmax(logits)."
+        ),
     )
     logits: list[float] | None = pydantic.Field(
         default=None,

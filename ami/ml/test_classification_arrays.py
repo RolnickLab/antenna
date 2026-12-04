@@ -1,10 +1,10 @@
-"""Tests for which classification arrays are stored and how scores are read back."""
+"""Tests for which classification arrays are stored and how probabilities are read back."""
 
 from django.test import SimpleTestCase
 
 from ami.main.api.serializers import ClassificationSerializer
 from ami.main.models import Classification
-from ami.main.models_future.classifications import arrays_to_store, probabilities
+from ami.ml.classification_arrays import arrays_to_store, class_probabilities
 from ami.utils.stats import softmax
 
 
@@ -50,11 +50,25 @@ class TestProbabilities(SimpleTestCase):
         self.assertEqual([index for index, _ in top], [1, 2])
         self.assertAlmostEqual(top[0][1], softmax([1.0, 3.0, 2.0])[1], places=12)
 
-    def test_stored_scores_take_precedence(self):
-        self.assertEqual(probabilities([0.7, 0.2, 0.1], [1.0, 3.0, 2.0]), [0.7, 0.2, 0.1])
+    def test_logits_take_precedence_over_stored_scores(self):
+        """The logits are the primary source, so calibrated scores stored beside them are not read."""
+        got = class_probabilities([1.0, 3.0, 2.0], [0.7, 0.2, 0.1])
+        for value, expected in zip(got, softmax([1.0, 3.0, 2.0])):
+            self.assertAlmostEqual(value, expected, places=12)
+
+    def test_stored_scores_used_without_logits(self):
+        self.assertEqual(class_probabilities(None, [0.7, 0.2, 0.1]), [0.7, 0.2, 0.1])
 
     def test_logits_that_are_probabilities_are_used_as_is(self):
-        self.assertEqual(probabilities(None, [0.2, 0.8]), [0.2, 0.8])
+        self.assertEqual(class_probabilities([0.2, 0.8], None), [0.2, 0.8])
+
+    def test_stored_scores_used_when_logits_look_like_probabilities(self):
+        """Both arrays are kept only when they differ, so the logits are then real and the scores win."""
+        scores = softmax([0.2, 0.3, 0.5]).tolist()
+        self.assertEqual(class_probabilities([0.2, 0.3, 0.5], scores), scores)
+
+    def test_empty_without_either_array(self):
+        self.assertEqual(class_probabilities(None, None), [])
 
     def test_api_returns_scores_computed_from_logits(self):
         """The API's ``scores`` field stays filled for a row that stores only logits."""

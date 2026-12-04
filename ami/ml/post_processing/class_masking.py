@@ -174,9 +174,9 @@ def make_classifications_filtered_by_taxa_list(
 
         for classification in batch:
             i += 1
-            # Probabilities come from the stored scores, or from softmax(logits) when only
-            # the logits are stored. Rows whose "logits" are probabilities are read as such.
-            probs = np.asarray(classification.scores_or_softmax(), dtype=float)
+            # Probabilities come from softmax(logits), or from the stored scores for rows
+            # without logits. Rows whose "logits" are probabilities are read as such.
+            probs = np.asarray(classification.probabilities(), dtype=float)
             if len(probs) != num_categories:
                 task_logger.warning(
                     f"Classification {classification.pk}: {len(probs)} scores "

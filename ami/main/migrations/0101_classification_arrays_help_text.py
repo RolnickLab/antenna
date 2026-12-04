@@ -25,7 +25,7 @@ class Migration(migrations.Migration):
             name="scores",
             field=django.contrib.postgres.fields.ArrayField(
                 base_field=models.FloatField(),
-                help_text="The probability per class, calibrated by the model maker, usually softmax(logits). Stored only when it differs from softmax(logits), and to be removed once older classifications have logits; read it with scores_or_softmax().",
+                help_text="The probability per class, as reported by the model, usually softmax(logits). Kept for older classifications without logits and to be removed once they have them. Stored only when it differs from softmax(logits); read probabilities with probabilities().",
                 null=True,
                 size=None,
             ),

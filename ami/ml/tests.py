@@ -22,7 +22,7 @@ from ami.main.models import (
     TaxonRank,
     group_images_into_events,
 )
-from ami.main.models_future.classifications import logits_are_probabilities
+from ami.ml.classification_arrays import logits_are_probabilities
 from ami.ml.models import Algorithm, AlgorithmCategoryMap, Pipeline, ProcessingService
 from ami.ml.models.pipeline import (
     collect_images,
@@ -2432,3 +2432,15 @@ class TestClassificationArraysOnRerun(TestCase):
         self.assertEqual(rerun.pk, existing.pk)
         self.assertIsNone(rerun.scores)
         self.assertEqual(rerun.logits, self.logits)
+
+    def test_logits_only_response_is_saved(self):
+        """A service that sends only logits gets a classification whose score is the top of softmax(logits)."""
+        response = self.response.copy(update={"scores": []})
+        classification, created = create_classification(self.detection, response, self.algorithms)
+
+        self.assertTrue(created)
+        classification.refresh_from_db()
+        self.assertIsNone(classification.scores)
+        self.assertEqual(classification.logits, self.logits)
+        self.assertEqual(classification.taxon.name, "Rerun beta")
+        self.assertAlmostEqual(classification.score, max(self.scores), places=12)
