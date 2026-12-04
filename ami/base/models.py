@@ -1,3 +1,5 @@
+import typing
+
 from django.contrib.auth.models import AbstractUser, AnonymousUser
 from django.db import models
 from django.db.models import Q, QuerySet
@@ -40,19 +42,30 @@ def has_many_to_many_project_relation(model: type[models.Model]) -> bool:
 
 
 class BaseQuerySet(QuerySet):
-    def without_large_fields(self, *relations: str) -> QuerySet:
+    def without_large_fields(self, *relations: str) -> typing.Self:
         """Skip loading the large columns that list and nested API responses never show.
 
         Each model names these columns in its ``large_fields`` attribute. They are deferred on
-        this queryset's model and on each named ``select_related`` relation, for example
-        ``"applied_to"``. Endpoints that return these columns must not use this.
+        this queryset's model and on each named relation, for example ``"applied_to"``. Call
+        ``select_related()`` for a relation first; a relation that is not selected raises
+        ``ValueError``, because deferring its columns would silently do nothing. A later
+        ``.only()`` keeps these columns deferred. Endpoints that return these columns must
+        not use this.
         """
         fields = list(getattr(self.model, "large_fields", ()))
         for relation in relations:
             model = self.model
+            selected = self.query.select_related
             for part in relation.split("__"):
-                model = model._meta.get_field(part).related_model
-            fields += [f"{relation}__{field}" for field in getattr(model, "large_fields", ())]
+                field = model._meta.get_field(part)
+                if not (field.many_to_one or field.one_to_one):
+                    raise ValueError(f"{relation!r} is not a foreign key of {self.model.__name__}")
+                if selected is not True:
+                    if not isinstance(selected, dict) or part not in selected:
+                        raise ValueError(f"Call select_related({relation!r}) before without_large_fields()")
+                    selected = selected[part]
+                model = field.related_model
+            fields += [f"{relation}__{name}" for name in getattr(model, "large_fields", ())]
         return self.defer(*fields)
 
     def visible_for_user(self, user: User | AnonymousUser) -> QuerySet:

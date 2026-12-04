@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, models
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from guardian.shortcuts import assign_perm, get_perms, remove_perm
@@ -4203,8 +4203,9 @@ class TestOccurrenceDetailQueryCount(APITestCase):
         ]
         self.assertTrue(classification_selects, "expected the detail view to prefetch each frame's classifications")
         for sql in classification_selects:
-            self.assertNotIn('"main_classification"."logits"', sql)
-            self.assertNotIn('"main_classification"."scores"', sql)
+            # Any table alias: the applied_to self-join selects its columns as e.g. T5."logits".
+            selected_columns = sql.split(" FROM ", 1)[0]
+            self.assertNotRegex(selected_columns, r'\."(logits|scores)"')
 
     def test_detail_query_count_does_not_scale_with_detections(self):
         """Detail with many detections per occurrence must not multiply queries.
@@ -4290,8 +4291,20 @@ class TestCaptureDetailDetectionPrefetch(APITestCase):
             self.assertNotIn("main_classification", sql)
             self.assertNotIn('"main_detection"."similarity_vector"', sql)
         for q in ctx.captured_queries:
-            self.assertNotIn('"main_classification"."logits"', q["sql"])
-            self.assertNotIn('"main_classification"."scores"', q["sql"])
+            self.assertNotRegex(q["sql"], r'\."(logits|scores)"')
+
+
+class TestWithoutLargeFields(SimpleTestCase):
+    def test_relation_must_be_a_selected_foreign_key(self):
+        """Naming a relation the query does not join must fail, because its columns would not be skipped."""
+        with self.assertRaises(ValueError):
+            Classification.objects.without_large_fields("applied_to")
+        with self.assertRaises(ValueError):
+            Classification.objects.select_related("taxon").without_large_fields("score")
+        qs = Classification.objects.select_related("applied_to__algorithm").without_large_fields("applied_to")
+        deferred, is_defer = qs.query.deferred_loading
+        self.assertTrue(is_defer)
+        self.assertEqual(deferred, {"logits", "scores", "applied_to__logits", "applied_to__scores"})
 
 
 class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):
