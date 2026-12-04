@@ -35,6 +35,7 @@ describe('Occurrence score for display', () => {
       algorithmName: 'Test species classifier',
       score: 0.3123,
       scoreLabel: '0.31',
+      taxonId: '2',
       taxonName: 'Noctua pronuba',
     })
     expect(occurrence.displayScoreTooltip).toBe(
@@ -59,5 +60,41 @@ describe('Occurrence score for display', () => {
     expect(occurrence.displayScoreTooltip).toBe(
       'Machine prediction score\n0.3123'
     )
+  })
+
+  test('a verification that disagrees with the model shows a neutral ring', () => {
+    // The person chose taxon 1; the model's best prediction is taxon 2.
+    const occurrence = new Occurrence(serverOccurrence({ verified: true }))
+
+    expect(occurrence.displayScoreIsNeutral).toBe(true)
+  })
+
+  test('a verification that agrees with the model keeps the coloured ring', () => {
+    const occurrence = new Occurrence(
+      serverOccurrence({
+        verified: true,
+        bestMachinePrediction: {
+          ...MACHINE_PREDICTION,
+          taxon: { id: 1, name: 'Agrotis ipsilon' },
+        },
+      })
+    )
+
+    expect(occurrence.displayScore).toBe(0.3123)
+    expect(occurrence.displayScoreIsNeutral).toBe(false)
+  })
+
+  test('an unverified occurrence never shows a neutral ring', () => {
+    const occurrence = new Occurrence(serverOccurrence({ verified: false }))
+
+    expect(occurrence.displayScoreIsNeutral).toBe(false)
+  })
+
+  test('a verified occurrence without a machine prediction keeps the coloured ring', () => {
+    const occurrence = new Occurrence(
+      serverOccurrence({ verified: true, bestMachinePrediction: null })
+    )
+
+    expect(occurrence.displayScoreIsNeutral).toBe(false)
   })
 })

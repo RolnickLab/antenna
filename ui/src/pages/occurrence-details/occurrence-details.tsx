@@ -158,6 +158,7 @@ export const OccurrenceDetails = ({
               <IdentificationScore
                 confirmed={occurrence.determinationVerified}
                 confidenceScore={occurrence.displayScore}
+                neutral={occurrence.displayScoreIsNeutral}
               />
             </BasicTooltip>
           ) : null}

@@ -26,6 +26,7 @@ export const OccurrenceActions = ({
           <IdentificationScore
             confirmed={item.determinationVerified}
             confidenceScore={item.displayScore}
+            neutral={item.displayScoreIsNeutral}
           />
         </BasicTooltip>
       ) : null}

@@ -69,6 +69,7 @@ export const columns = ({
     renderCell: (item: Occurrence) => (
       <BasicTableCell>
         <DeterminationScore
+          neutral={item.displayScoreIsNeutral}
           score={item.displayScore}
           scoreLabel={item.determinationScoreLabel}
           tooltip={item.displayScoreTooltip}

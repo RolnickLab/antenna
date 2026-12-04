@@ -4207,6 +4207,46 @@ class TestOccurrenceListVerifiedMachineScore(APITestCase):
         self.assertAlmostEqual(unverified_row["determination_score"], self.MACHINE_SCORE)
         self.assertAlmostEqual(unverified_row["best_machine_prediction"]["score"], self.MACHINE_SCORE)
 
+    def _add_classification(self, occurrence: Occurrence, score: float, terminal: bool, algorithm=None):
+        """Add a classification of another taxon to the occurrence's first detection."""
+        from ami.ml.models import Algorithm
+
+        algorithm = algorithm or Algorithm.objects.create(name="Second classifier", key="second-classifier")
+        taxon = Taxon.objects.filter(projects=self.project).exclude(pk=occurrence.determination_id).first()
+        detection = occurrence.detections.first()
+        assert detection is not None
+        return Classification.objects.create(
+            detection=detection,
+            taxon=taxon,
+            score=score,
+            terminal=terminal,
+            algorithm=algorithm,
+            timestamp=datetime.datetime.now(),
+        )
+
+    def test_verified_row_reports_the_best_score_across_algorithms(self):
+        """With two classifiers, the verified row reports the higher-scoring one."""
+        verified = self.occurrences[0]
+        other = self._add_classification(verified, score=0.62, terminal=True)
+        self._verify(verified)
+
+        rows, _ = self._list()
+        prediction = rows[verified.pk]["best_machine_prediction"]
+        self.assertAlmostEqual(prediction["score"], 0.62)
+        self.assertEqual(prediction["algorithm"]["name"], other.algorithm.name)
+
+    def test_verified_row_prefers_a_terminal_prediction(self):
+        """A non-terminal classification (an intermediate model, or one demoted by class
+        masking) does not replace the terminal one, even with a higher score."""
+        verified = self.occurrences[0]
+        self._add_classification(verified, score=0.95, terminal=False)
+        self._verify(verified)
+
+        rows, _ = self._list()
+        prediction = rows[verified.pk]["best_machine_prediction"]
+        self.assertAlmostEqual(prediction["score"], self.MACHINE_SCORE)
+        self.assertEqual(prediction["algorithm"]["name"], self.algorithm.name)
+
     def test_taxon_queries_do_not_grow_with_page_size(self):
         """Every taxon in a row (determination, identification, machine prediction, and their
         parents) comes from a join or prefetch, not a query per row. Per-row permission queries

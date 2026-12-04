@@ -17,6 +17,7 @@ export interface BestMachinePrediction {
   algorithmName?: string
   score: number
   scoreLabel: string
+  taxonId?: string
   taxonName?: string
 }
 
@@ -47,6 +48,7 @@ export class Occurrence {
       algorithmName: prediction.algorithm?.name,
       score: prediction.score,
       scoreLabel: prediction.score.toFixed(2),
+      taxonId: prediction.taxon ? `${prediction.taxon.id}` : undefined,
       taxonName: prediction.taxon?.name,
     }
   }
@@ -126,6 +128,18 @@ export class Occurrence {
     }
 
     return this.determinationScore
+  }
+
+  // The shown score belongs to the model's taxon. When a person verified a different
+  // taxon, a coloured ring would rate the person's taxon, so the ring is neutral.
+  get displayScoreIsNeutral(): boolean {
+    const prediction = this.bestMachinePrediction
+
+    return (
+      this.determinationVerified &&
+      !!prediction &&
+      prediction.taxonId !== this.determinationTaxon.id
+    )
   }
 
   get displayScoreTooltip(): string {
