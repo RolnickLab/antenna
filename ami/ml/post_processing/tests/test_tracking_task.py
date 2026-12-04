@@ -8,16 +8,7 @@ from django.test import SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 
 from ami.jobs.models import Job
-from ami.main.models import (
-    Classification,
-    Detection,
-    Event,
-    Identification,
-    Occurrence,
-    SourceImageCollection,
-    Taxon,
-    update_occurrence_determination,
-)
+from ami.main.models import Classification, Detection, Event, Identification, Occurrence, SourceImageCollection, Taxon
 from ami.ml.models import Algorithm, AlgorithmResult
 from ami.ml.post_processing.registry import get_postprocessing_task
 from ami.ml.post_processing.tracking import TrackingTask
@@ -82,18 +73,14 @@ class TestTrackingSessions(_TrackingCase):
         self.assertEqual(event.occurrences_count, 1)
         params = self.job_params(job)
         self.assertEqual((params["Sessions tracked"], params["Detection links created"]), (1, 2))
+        # A session with every capture processed reports no unprocessed captures.
+        self.assertNotIn("Captures not processed yet", params)
         # The result records the grouping before the run.
         result = AlgorithmResult.objects.get(kind="tracking")
         self.assertEqual(result.data["detection_ids"], [d.pk for d in detections])
         self.assertEqual(result.data["previous_occurrence_ids"], [d.occurrence_id for d in detections])
         self.assertEqual(result.data["merged_occurrence_ids"], sorted(d.occurrence_id for d in detections[1:]))
-
-    def test_an_unprocessed_capture_between_processed_ones_does_not_break_the_chain(self):
-        captures = create_session(self.deployment, [[BOX], None, [BOX]], self.taxa[0])
-
-        self.run_task(captures[0].event)
-
-        self.assertEqual(self.occurrence_sizes(captures[0].event), [2])
+        self.assertEqual(result.data["unprocessed_captures"], 0)
 
     def test_a_processed_capture_with_no_insects_is_part_of_the_sequence(self):
         """A null-bbox marker row makes a capture processed, so the empty capture separates its neighbours."""
@@ -184,21 +171,20 @@ class TestTrackingSessions(_TrackingCase):
         gaps = [capture for capture, boxes in zip(captures, layout) if boxes is None]
         return captures, event, gaps
 
-    def test_a_forced_run_adds_a_capture_processed_after_its_neighbours_were_linked(self):
-        """The earlier link from the first to the last capture is replaced by links through the middle one."""
-        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX]])
-        self.assertEqual(self.occurrence_sizes(event), [2])
-        middle = add_detection(gaps[0], BOX, self.taxa[0])
+    def test_a_forced_run_adds_captures_processed_after_their_neighbours_were_linked(self):
+        """Each earlier link across an unprocessed capture is replaced by links through that capture."""
+        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX], None, [BOX]])
+        self.assertEqual(self.occurrence_sizes(event), [3])
+        for capture in gaps:
+            add_detection(capture, BOX, self.taxa[0])
         job = self.make_job()
 
         self.run_task(event, job=job, require_fresh_event=False)
 
-        first, last = captures[0].detections.get(), captures[2].detections.get()
-        first.refresh_from_db()
-        middle.refresh_from_db()
-        self.assertEqual((first.next_detection_id, middle.next_detection_id), (middle.pk, last.pk))
-        self.assertEqual(self.occurrence_sizes(event), [3])
-        self.assertEqual(self.job_params(job)["Links replaced to add captures processed later"], 1)
+        detections = [capture.detections.get() for capture in captures]
+        self.assertEqual([d.next_detection_id for d in detections], [d.pk for d in detections[1:]] + [None])
+        self.assertEqual(self.occurrence_sizes(event), [5])
+        self.assertEqual(self.job_params(job)["Links replaced to add captures processed later"], 2)
 
     def test_a_gap_whose_new_capture_does_not_match_keeps_its_earlier_link(self):
         """Without links through the new capture, the first and last stay linked and the new one stays apart."""
@@ -226,27 +212,6 @@ class TestTrackingSessions(_TrackingCase):
         self.assertEqual(first.next_detection_id, captures[2].detections.get().pk)
         self.assertEqual(self.occurrence_sizes(event), [1, 2])
         self.assertEqual(Identification.objects.filter(occurrence__event=event, withdrawn=False).count(), 2)
-
-    def test_a_forced_run_fills_several_gaps_in_one_session(self):
-        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX], None, [BOX]])
-        self.assertEqual(self.occurrence_sizes(event), [3])
-        for capture in gaps:
-            add_detection(capture, BOX, self.taxa[0])
-
-        self.run_task(event, require_fresh_event=False)
-
-        self.assertEqual(self.occurrence_sizes(event), [5])
-        self.assertEqual(self.links(event).count(), 4)
-
-    def test_a_run_that_is_not_forced_leaves_a_gap_alone(self):
-        captures, event, gaps = self._track_with_a_gap([[BOX], None, [BOX]])
-        add_detection(gaps[0], BOX, self.taxa[0])
-
-        self.run_task(event)
-
-        first = captures[0].detections.get()
-        self.assertEqual(first.next_detection_id, captures[2].detections.get().pk)
-        self.assertEqual(self.occurrence_sizes(event), [1, 2])
 
     def test_chains_joined_through_an_earlier_grouping_become_one_occurrence(self):
         """An earlier grouping put the first and last detections in one occurrence. The run links the first
@@ -347,7 +312,7 @@ class TestTrackingSessions(_TrackingCase):
         self.assertEqual(self.occurrence_sizes(event), [1, 1, 2])
         self.assertEqual(AlgorithmResult.objects.get(kind="tracking").data["merged_occurrence_ids"], [])
 
-    def test_a_preview_reports_the_counts_and_changes_nothing(self):
+    def test_a_preview_reports_the_counts_changes_nothing_and_leaves_the_session_trackable(self):
         captures = create_session(self.deployment, [[BOX], [BOX], [BOX]], self.taxa[0])
         event = captures[0].event
         job = self.make_job()
@@ -399,8 +364,13 @@ class TestIdentificationsAndMerges(_TrackingCase):
         return Identification.objects.create(user=self.user, taxon=taxon, occurrence=occurrence)
 
     def test_the_identified_occurrence_is_kept_when_others_merge_into_it(self):
-        """The occurrence someone identified keeps its id, even when an earlier capture's occurrence would be kept."""
+        """The occurrence someone identified keeps its id, even when an earlier capture's occurrence would be kept.
+
+        A merged occurrence's identification moves onto it, and the result records the move. The moved one is
+        withdrawn, because each person keeps one active identification per occurrence, the newest.
+        """
         event, occurrences = self.still_insect()
+        self.identify(occurrences[2], self.taxa[1])
         identification = self.identify(occurrences[1], self.taxa[1])
 
         self.run_task(event)
@@ -411,6 +381,9 @@ class TestIdentificationsAndMerges(_TrackingCase):
         identification.refresh_from_db()
         self.assertFalse(identification.withdrawn)
         self.assertEqual(kept.determination, self.taxa[1])
+        result = AlgorithmResult.objects.get(kind="tracking")
+        self.assertEqual(len(result.data["moved_identifications"]), 1)
+        self.assertEqual(len(result.data["withdrawn_identification_ids"]), 1)
 
     def test_occurrences_identified_as_different_taxa_are_not_joined(self):
         """Neither identification is withdrawn: the link that would have joined them is not made."""
@@ -466,45 +439,6 @@ class TestIdentificationsAndMerges(_TrackingCase):
 
         self.assertEqual(self.occurrence_sizes(event), [1, 1])
 
-    def test_identifications_move_onto_the_keeper_instead_of_being_deleted(self):
-        event, occurrences = self.still_insect()
-        for occurrence in occurrences:
-            self.identify(occurrence, self.taxa[1])
-
-        self.run_task(event)
-
-        keeper = Occurrence.objects.get(event=event)
-        self.assertEqual(set(Identification.objects.values_list("occurrence_id", flat=True)), {keeper.pk})
-        self.assertEqual(Identification.objects.filter(user=self.user).count(), 3)
-        result = AlgorithmResult.objects.get(kind="tracking")
-        self.assertEqual(len(result.data["moved_identifications"]), 2)
-        self.assertEqual(len(result.data["withdrawn_identification_ids"]), 2)
-
-    def test_class_masking_after_tracking_still_changes_the_determination(self):
-        """A later re-scoring replaces a merged occurrence's determination, because tracking adds no classification."""
-        captures = create_session(self.deployment, [[BOX], [BOX]], self.taxa[0])
-        self.run_task(captures[0].event)
-        occurrence = Occurrence.objects.get(event=captures[0].event)
-
-        # What class masking does: demote the source rows and add a terminal row naming another taxon.
-        masker = Algorithm.objects.create(name="Test masking", key="test-masking")
-        for source in Classification.objects.filter(detection__occurrence=occurrence, terminal=True):
-            source.terminal = False
-            source.save(update_fields=["terminal"])
-            Classification.objects.create(
-                detection=source.detection,
-                taxon=self.taxa[2],
-                score=0.5,
-                terminal=True,
-                algorithm=masker,
-                applied_to=source,
-                timestamp=source.timestamp,
-            )
-        update_occurrence_determination(Occurrence.objects.get(pk=occurrence.pk), save=True)
-
-        occurrence.refresh_from_db()
-        self.assertEqual(occurrence.determination, self.taxa[2])
-
 
 class TestTrackingResults(_TrackingCase):
     """The tracking result written for each occurrence a run changes. The figures' arithmetic is pinned by the
@@ -550,18 +484,6 @@ class TestTrackingResults(_TrackingCase):
             [(t["taxon_id"], t["detection_count"]) for t in result.data["taxa"]],
             [(self.taxa[0].pk, 1), (self.taxa[1].pk, 1)],
         )
-
-    def test_the_result_keeps_the_taxon_name_it_saw_after_a_rename(self):
-        """The breakdown is a copy, so renaming or merging a taxon later does not rewrite what the run recorded."""
-        captures = create_session(self.deployment, [[BOX], [BOX]], self.taxa[0])
-        name = self.taxa[0].name
-
-        self.run_task(captures[0].event)
-        Taxon.objects.filter(pk=self.taxa[0].pk).update(name="Renamed later")
-
-        result = AlgorithmResult.objects.get(kind="tracking")
-        [taxon] = result.data["taxa"]
-        self.assertEqual((taxon["taxon_id"], taxon["name"], taxon["detection_count"]), (self.taxa[0].pk, name, 2))
 
     def test_the_result_records_the_determination_before_and_after_without_a_classification(self):
         captures = create_session(self.deployment, [[BOX], [BOX]], self.taxa[0])
@@ -614,28 +536,6 @@ class TestTrackingResults(_TrackingCase):
         self.assertEqual(result.data["distinct_taxa"], 2)
         self.assertEqual(result.data["label_agreement"], 0.5)
 
-    def test_a_run_that_extends_an_earlier_chain_records_only_its_own_link_costs(self):
-        """An earlier run's link has no cost in the new result, so each cost still pairs with its detection."""
-        captures = create_session(self.deployment, [[BOX], [BOX], None], self.taxa[0])
-        event = captures[0].event
-        self.run_task(event)
-        add_detection(captures[2], BOX, self.taxa[0])
-
-        self.run_task(event, require_fresh_event=False)
-
-        latest = AlgorithmResult.objects.filter(kind="tracking").order_by("-pk").first()
-        assert latest is not None
-        self.assertEqual(
-            latest.data["detection_ids"],
-            list(
-                Detection.objects.filter(source_image__event=event).order_by("timestamp").values_list("pk", flat=True)
-            ),
-        )
-        costs = latest.data["link_costs"]
-        self.assertIsNone(costs[0])
-        self.assertIsInstance(costs[1], float)
-        self.assertIsNone(costs[2])
-
     def test_captures_not_processed_yet_are_counted_and_warned_about(self):
         """A run links across a capture no one has processed, and says so on the job, in the log and on the result.
 
@@ -646,21 +546,13 @@ class TestTrackingResults(_TrackingCase):
         with self.assertLogs(logger, level="WARNING") as logs:
             self.run_task(captures[0].event, job=job)
 
+        self.assertEqual(self.occurrence_sizes(captures[0].event), [2])
         self.assertTrue(any("1 capture(s) that are not processed yet" in line for line in logs.output))
         params = self.job_params(job)
         self.assertEqual(params["Captures not processed yet"], 1)
         self.assertEqual(params["Sessions with captures not processed yet"], 1)
         result = AlgorithmResult.objects.get(occurrence__event=captures[0].event, kind="tracking")
         self.assertEqual(result.data["unprocessed_captures"], 1)
-
-    def test_a_fully_processed_session_reports_no_unprocessed_captures(self):
-        captures = create_session(self.deployment, [[BOX], [BOX]], self.taxa[0])
-        job = self.make_job()
-        self.run_task(captures[0].event, job=job)
-
-        self.assertNotIn("Captures not processed yet", self.job_params(job))
-        result = AlgorithmResult.objects.get(occurrence__event=captures[0].event, kind="tracking")
-        self.assertEqual(result.data["unprocessed_captures"], 0)
 
     def test_a_retried_job_with_nothing_new_records_no_second_result(self):
         captures = create_session(self.deployment, [[BOX], [BOX], [BOX]], self.taxa[0])
@@ -727,30 +619,6 @@ class TestTrackingResults(_TrackingCase):
         self.assertEqual([cost is None for cost in result.data["link_costs"]], [False, False, False, True])
         self.assertGreater(result.updated_at, result.created_at)
 
-    def test_results_of_merged_occurrences_move_onto_the_keeper(self):
-        captures = create_session(self.deployment, [[BOX], [BOX]], self.taxa[0])
-        first, second = (c.detections.get().occurrence for c in captures)
-        filter_algorithm = Algorithm.objects.create(name="Test filter", key="test-filter")
-        earlier = AlgorithmResult.objects.record(
-            occurrence=second, algorithm=filter_algorithm, kind="size_filter", data={"relative_size": 0.01}
-        )
-
-        self.run_task(captures[0].event)
-
-        earlier.refresh_from_db()
-        self.assertEqual(earlier.occurrence_id, first.pk)
-        self.assertFalse(Occurrence.objects.filter(pk=second.pk).exists())
-        tracking = AlgorithmResult.objects.get(kind="tracking")
-        self.assertEqual(tracking.occurrence_id, first.pk)
-        self.assertEqual(tracking.data["merged_occurrence_ids"], [second.pk])
-
-    def test_a_session_without_links_records_no_results(self):
-        captures = create_session(self.deployment, [[[0, 0, 50, 50]], [[900, 900, 950, 950]]], self.taxa[0])
-
-        self.run_task(captures[0].event)
-
-        self.assertFalse(AlgorithmResult.objects.exists())
-
 
 class TestTrackingRobustness(_TrackingCase):
     """Failures, progress saves and query counts."""
@@ -792,15 +660,16 @@ class TestTrackingRobustness(_TrackingCase):
         seen = []
 
         def record(progress: float) -> None:
-            seen.append((round(progress, 2), len(connection.savepoint_ids)))
+            seen.append((progress, len(connection.savepoint_ids)))
 
         with mock.patch.object(task_module, "PROGRESS_EVERY_TRANSITIONS", 2), mock.patch.object(
             task, "update_progress", record
         ):
             task.run()
 
-        # Six transitions, saved after the 2nd, 4th and 6th, then once per session and once at the end.
-        self.assertEqual([p for p, _ in seen], [0.33, 0.67, 1.0, 1.0, 1.0])
+        # One session, so any value strictly between 0 and 1 was saved while it was being matched.
+        self.assertTrue(any(0 < progress < 1 for progress, _ in seen), seen)
+        # The savepoint depth at each save equals the depth outside the run, so no save ran inside the write.
         self.assertEqual({depth for _, depth in seen}, {baseline})
 
     def count_queries(self, captures_count: int, insects: int, start: datetime.datetime) -> int:

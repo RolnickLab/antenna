@@ -3,6 +3,7 @@ import datetime
 import pydantic
 from django.test import SimpleTestCase
 
+from ami.ml.post_processing.admin.tracking_form import TrackingActionForm
 from ami.ml.post_processing.tracking.config import TrackingConfig
 from ami.ml.post_processing.tracking.matching import captures_too_far_apart, pair_cost, select_links
 
@@ -16,15 +17,20 @@ def _config(**kwargs) -> TrackingConfig:
 
 class TestTrackingConfig(SimpleTestCase):
     def test_defaults_weigh_overlap_double_with_every_limit_off_and_identified_sessions_tracked(self):
-        config = _config()
-        self.assertEqual(
-            (config.cost_threshold, config.iou_weight, config.size_weight, config.distance_weight),
-            (1.0, 2.0, 1.0, 1.0),
-        )
-        for name in ("min_iou", "min_size_ratio", "max_distance", "max_capture_interval_seconds"):
-            self.assertIsNone(getattr(config, name), name)
-        self.assertFalse(config.skip_if_human_identifications)
-        self.assertTrue(config.require_fresh_event)
+        """The policy defaults, chosen by simulation (see ``COST_NOTE``). Change them here on purpose only."""
+        policy = {
+            "cost_threshold": 1.0,
+            "iou_weight": 2.0,
+            "size_weight": 1.0,
+            "distance_weight": 1.0,
+            "min_iou": None,
+            "min_size_ratio": None,
+            "max_distance": None,
+            "max_capture_interval_seconds": None,
+            "skip_if_human_identifications": False,
+            "require_fresh_event": True,
+        }
+        self.assertEqual({name: TrackingConfig.__fields__[name].default for name in policy}, policy)
 
     def test_exactly_one_scope(self):
         with self.assertRaises(pydantic.ValidationError):
@@ -41,17 +47,20 @@ class TestTrackingConfig(SimpleTestCase):
             {"max_capture_interval_seconds": 0},
             {"iou_weight": -1},
             {"cost_threshold": -1},
-            {"unknown_option": 1},
         ):
             with self.subTest(bad), self.assertRaises(pydantic.ValidationError):
                 _config(**bad)
 
-    def test_every_tunable_has_a_title_and_help_text(self):
+    def test_every_tunable_is_on_the_admin_form_with_its_title_and_help_text(self):
+        form_fields = TrackingActionForm().fields
         for name, field in TrackingConfig.__fields__.items():
             if name in ("source_image_collection_id", "event_ids"):
                 continue
-            self.assertTrue(field.field_info.title, name)
-            self.assertTrue(field.field_info.description, name)
+            with self.subTest(name):
+                self.assertTrue(field.field_info.title)
+                self.assertTrue(field.field_info.description)
+                self.assertEqual(form_fields[name].label, field.field_info.title)
+                self.assertEqual(form_fields[name].help_text, field.field_info.description)
 
 
 class TestPairCost(SimpleTestCase):

@@ -11,7 +11,6 @@ from ami.base.model_references import ModelRef
 from ami.jobs.job_config import job_config_fields
 from ami.jobs.models import Job
 from ami.main.models import SourceImageCollection
-from ami.ml.post_processing.tracking import TrackingConfig
 from ami.tests.fixtures.main import create_captures, setup_test_project
 from ami.users.models import User
 
@@ -62,12 +61,12 @@ class TestTrackingAdminActions(TestCase):
         )
 
     def test_renders_every_tunable_with_its_help_text_and_creates_no_job(self):
+        """Each field's title and help text come from ``TrackingConfig``; see ``TestTrackingConfig``."""
         response = self._post({})
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Run Occurrence tracking")
         for name in COST_FIELDS:
             self.assertContains(response, f'name="{name}"')
-            self.assertContains(response, TrackingConfig.__fields__[name].field_info.title)
         self.assertContains(response, "about 20 seconds apart")
         self.assertNotContains(response, 'name="event_ids"')
         self.assertEqual(Job.objects.filter(job_type_key="post_processing").count(), 0)
@@ -102,8 +101,12 @@ class TestTrackingAdminActions(TestCase):
 
     def test_the_jobs_sessions_are_named_as_records(self):
         """The job's config names its sessions as references, so the history can link them."""
-        self._post(self._knobs())
-        job = Job.objects.get(job_type_key="post_processing")
+        job = Job.objects.create(
+            name="Tracking",
+            project=self.project,
+            job_type_key="post_processing",
+            params={"task": "tracking", "config": {"event_ids": [self.event.pk]}},
+        )
 
         sessions = next(field for field in job_config_fields([job])[job.pk] if field.key == "event_ids")
 
