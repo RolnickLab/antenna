@@ -4,14 +4,16 @@ import typing
 from unittest import mock
 
 from django.db import connection
+from django.db.models import F
 from django.test import SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 
 from ami.jobs.models import Job
+from ami.main.api.views import LIVE_LABEL_AGREEMENT_SQL, LIVE_PATH_LENGTH_SQL
 from ami.main.models import Classification, Detection, Event, Identification, Occurrence, SourceImageCollection, Taxon
 from ami.ml.models import Algorithm, AlgorithmResult
 from ami.ml.post_processing.registry import get_postprocessing_task
-from ami.ml.post_processing.tracking import TrackingTask
+from ami.ml.post_processing.tracking import TrackingTask, stats
 from ami.ml.post_processing.tracking import task as task_module
 from ami.tests.fixtures.main import create_taxa, setup_test_project
 from ami.tests.fixtures.tracking import add_detection, create_session
@@ -620,6 +622,60 @@ class TestTrackingResults(_TrackingCase):
         self.assertEqual(sorted(result.data["merged_occurrence_ids"]), sorted(d.occurrence_id for d in before[1:]))
         self.assertEqual([cost is None for cost in result.data["link_costs"]], [False, False, False, True])
         self.assertGreater(result.updated_at, result.created_at)
+
+
+class TestLiveListFigures(_TrackingCase):
+    """The occurrence list computes movement and label agreement in SQL; they must match the tracking figures.
+
+    The SQL lives in ``ami/main/api/views.py`` and the figures in ``tracking/stats.py``. A rule changed in
+    one and not the other would make the list and the occurrence history disagree.
+    """
+
+    def test_the_live_sql_matches_the_tracking_stats(self):
+        moving = [[100, 100, 200, 200], [110, 100, 210, 200], [110, 112, 210, 212]]
+        still, lone = [700, 700, 800, 800], [400, 800, 420, 820]
+        captures = create_session(
+            self.deployment, [[moving[0], still], [moving[1], still], [moving[2], still, lone]], self.taxa[0]
+        )
+        event = captures[0].event
+        # A weaker label for another taxon on one detection.
+        relabelled = captures[1].detections.get(bbox=moving[1])
+        Classification.objects.filter(detection=relabelled).update(taxon=self.taxa[1], score=0.6)
+        self.run_task(event)
+        # After the run: a human identification changes the determination the agreement is measured
+        # against, and one capture loses its dimensions, which both sides must skip.
+        Identification.objects.create(
+            user=UserFactory(), taxon=self.taxa[1], occurrence=Occurrence.objects.get(detections=relabelled)
+        )
+        type(captures[1]).objects.filter(pk=captures[1].pk).update(width=None, height=None)
+
+        occurrences = list(Occurrence.objects.filter(event=event))
+        self.assertEqual(sorted(o.detections.count() for o in occurrences), [1, 3, 3])
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT main_occurrence.id, ({LIVE_PATH_LENGTH_SQL}), ({LIVE_LABEL_AGREEMENT_SQL}) "
+                "FROM main_occurrence WHERE id = ANY(%s)",
+                [[o.pk for o in occurrences]],
+            )
+            live = {pk: (path, agreement) for pk, path, agreement in cursor.fetchall()}
+
+        for occurrence in occurrences:
+            detections = list(
+                occurrence.detections.filter(bbox__isnull=False)
+                .select_related("source_image")
+                .order_by("source_image__timestamp", "pk")
+            )
+            boxes = [d.bbox for d in detections]
+            sizes = [(d.source_image.width, d.source_image.height) for d in detections]
+            best_first = ("-terminal", F("score").desc(nulls_last=True), "-created_at", "-pk")
+            labels = [best.taxon_id for d in detections if (best := d.classifications.order_by(*best_first).first())]
+            occurrence.refresh_from_db()
+            expected = (
+                stats.path_length(boxes, stats.frame_diagonal(sizes, boxes)),
+                stats.label_agreement(labels, occurrence.determination_id),
+            )
+            with self.subTest(detections=len(detections)):
+                self.assertEqual(live[occurrence.pk], expected)
 
 
 class TestTrackingRobustness(_TrackingCase):
