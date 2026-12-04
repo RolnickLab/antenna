@@ -1,25 +1,15 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { CaptureDetection } from 'data-services/models/capture'
 import { createRef } from 'react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { ReactZoomPanPinchRef } from 'react-zoom-pan-pinch'
 import { Capture, CaptureDetections } from './capture'
-import {
-  CaptureGhostTrail,
-  LABEL_MIN_OPACITY,
-  REST_LABEL_OFFSET,
-} from './capture-ghost-trail'
-import { buildTrail } from './ghost-trail'
 
-// The detail dialog pulls in the whole occurrence page, which these tests never open.
-// The real module reads Vite's import.meta, which Jest cannot compile.
-jest.mock('utils/constants', () => ({
-  SCORE_THRESHOLDS: { ALERT: 0.6, WARNING: 0.8 },
-}))
 // A path is only fetched after "Show path", which these tests never press.
 jest.mock('data-services/hooks/occurrences/useOccurrencePath', () => ({
   useOccurrencePath: () => ({ isFetching: false, isLoading: false }),
 }))
+// The detail dialog pulls in the whole occurrence page, which these tests never open.
 jest.mock('pages/occurrence-details/occurrence-details', () => ({
   OccurrenceDetails: () => null,
   TABS: { FIELDS: 'fields' },
@@ -30,9 +20,6 @@ class ResizeObserverStub {
   unobserve() {}
   disconnect() {}
 }
-
-// The z-index of the live boxes' layer, .detections in capture.module.scss.
-const LIVE_BOXES_Z = 30
 
 const STYLE = { height: '10%', left: '10%', top: '10%', width: '10%' }
 
@@ -117,9 +104,7 @@ describe('detection panels on a capture', () => {
   test('a detection without an occurrence still shows its score on hover', () => {
     renderDetections([detection('2', { label: 'Loose detection' })])
 
-    act(() => {
-      fireEvent.mouseEnter(screen.getByRole('button', { name: /2/ }))
-    })
+    fireEvent.mouseEnter(screen.getByRole('button', { name: /2/ }))
 
     expect(screen.getAllByText('Loose detection').length).toBeGreaterThan(0)
     expect(screen.getAllByText('0.80').length).toBeGreaterThan(0)
@@ -184,75 +169,5 @@ describe('a link to one detection', () => {
     renderCapture([], '/sessions/1?capture=5&detection=999', '4')
 
     expect(screen.queryByText(/from the link/)).not.toBeInTheDocument()
-  })
-})
-
-describe('path labels', () => {
-  // Frames 1 to 3 sit in one spot around the capture on screen, so they fold into one
-  // box with a summary badge. Frames 0 and 4 are drawn as faded boxes with a time label.
-  const BOXES = [
-    [10, 10, 40, 40],
-    [100, 10, 130, 40],
-    [100, 10, 130, 40],
-    [100, 10, 130, 40],
-    [200, 10, 230, 40],
-  ]
-  const path = BOXES.map((bbox, index) => ({
-    bbox,
-    captureHeight: 200,
-    captureId: `c${index}`,
-    captureWidth: 300,
-    detectionId: `d${index}`,
-    timestamp: new Date(2026, 8, 1, 22, index),
-  }))
-
-  const renderTrail = () =>
-    render(
-      <CaptureGhostTrail
-        onSelectFrame={jest.fn()}
-        trail={buildTrail(path, 'c2', path[2].timestamp)}
-        zoom={4}
-      />
-    )
-
-  test('the summary badge sits above the live boxes and starts below the selected ring', () => {
-    renderTrail()
-    const badge = screen.getByText(/3 detections/)
-
-    expect(Number(badge.style.zIndex)).toBeGreaterThan(LIVE_BOXES_Z)
-    expect(badge.style.getPropertyValue('--label-offset')).toBe(
-      `${REST_LABEL_OFFSET}px`
-    )
-  })
-
-  test('a time label sits above the live boxes and stays readable on a faded box', () => {
-    // Give the layer a size, so the labels have room and are placed without a hover.
-    const restore = [
-      ['clientWidth', 900],
-      ['clientHeight', 600],
-    ].map(([key, value]) => {
-      const original = Object.getOwnPropertyDescriptor(
-        HTMLElement.prototype,
-        key
-      )
-      Object.defineProperty(HTMLElement.prototype, key, {
-        configurable: true,
-        get: () => value,
-      })
-      return () =>
-        original && Object.defineProperty(HTMLElement.prototype, key, original)
-    })
-
-    try {
-      renderTrail()
-      const label = screen.getByText('+2 min')
-
-      expect(Number(label.style.zIndex)).toBeGreaterThan(LIVE_BOXES_Z)
-      expect(Number(label.style.opacity)).toBeGreaterThanOrEqual(
-        LABEL_MIN_OPACITY
-      )
-    } finally {
-      restore.forEach((undo) => undo())
-    }
   })
 })

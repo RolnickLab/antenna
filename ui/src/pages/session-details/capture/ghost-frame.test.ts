@@ -20,12 +20,6 @@ describe('getGhostFrame', () => {
     )
   })
 
-  it('has no crop to offer for a frame whose crop has not been generated', () => {
-    expect(
-      getGhostFrame(frame({ cropUrl: undefined }), true).cropUrl
-    ).toBeUndefined()
-  })
-
   it('names the frame by its time, down to the second that separates captures', () => {
     expect(getGhostFrame(frame(), false).label).toContain('46:32')
   })

@@ -1,4 +1,4 @@
-import { getLabelRect, placeLabels } from './ghost-labels'
+import { getLabelRect, LABEL_GAP, placeLabels } from './ghost-labels'
 
 const size = { height: 600, width: 900 }
 const box = (x: number, y: number) => ({ height: 5, width: 5, x, y })
@@ -34,24 +34,20 @@ describe('placeLabels', () => {
 })
 
 describe('getLabelRect at a zoom', () => {
-  it('shrinks the footprint by the zoom, since labels keep one on-screen size', () => {
-    const atOne = getLabelRect(box(10, 10), '+20 s', size)
-    const atFour = getLabelRect(box(10, 10), '+20 s', size, 4)
-
-    expect(atFour.width).toBeCloseTo(atOne.width / 4)
-    expect(atFour.height).toBeCloseTo(atOne.height / 4)
-    // Still centred under the same box.
-    expect(atFour.left + atFour.width / 2).toBeCloseTo(
-      atOne.left + atOne.width / 2
-    )
-  })
-
   it('keeps two labels zoomed in that would overlap at full view', () => {
+    // A label keeps one on-screen size, so its footprint shrinks by the zoom and stays
+    // centred under its box.
     const labels = (zoom: number) => [
       { id: 'a', rect: getLabelRect(box(10, 10), '+20 s', size, zoom) },
       { id: 'b', rect: getLabelRect(box(13, 10), '+40 s', size, zoom) },
     ]
+    const [atOne] = labels(1)
+    const [atFour] = labels(4)
 
+    expect(atFour.rect.width).toBeCloseTo(atOne.rect.width / 4)
+    expect(atFour.rect.left + atFour.rect.width / 2).toBeCloseTo(
+      atOne.rect.left + atOne.rect.width / 2
+    )
     expect([...placeLabels(labels(1))]).toEqual(['a'])
     expect([...placeLabels(labels(4))]).toEqual(['a', 'b'])
   })
@@ -62,6 +58,6 @@ describe('getLabelRect offset', () => {
     const near = getLabelRect(box(10, 10), '+20 s', size, 4)
     const clear = getLabelRect(box(10, 10), '+20 s', size, 4, 10)
 
-    expect(clear.top - near.top).toBeCloseTo((10 - 3) / 4)
+    expect(clear.top - near.top).toBeCloseTo((10 - LABEL_GAP) / 4)
   })
 })

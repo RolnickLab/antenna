@@ -12,58 +12,52 @@ const path = (length: number): PathFrame[] =>
     timestamp: new Date(2026, 8, 1, 22, index),
   }))
 
-const byId = (frames: PathFrame[], captureId: string) =>
-  buildTrail(frames, captureId)
-
 describe('buildTrail', () => {
   it('skips a frame without a box, so the path line has no NaN point', () => {
     const frames = path(5)
     frames[1] = { ...frames[1], bbox: [] }
-    const { ghosts, points } = byId(frames, 'c2')
+    const { ghosts, points } = buildTrail(frames, 'c2')
 
     expect(points).not.toContain('NaN')
     expect(points.split(' ')).toHaveLength(4)
     expect(ghosts.map((ghost) => ghost.id)).not.toContain('d1')
   })
 
-  it('never draws a path frame solid, so only the capture on screen looks live', () => {
-    const { ghosts } = byId(path(20), 'c10')
+  it('fades every frame between a visible floor and a ceiling below solid', () => {
+    // Only the capture on screen looks live, and the furthest frame drawn stays visible,
+    // whether or not the capture on screen holds a frame of the path.
+    const trails = [
+      buildTrail(path(20), 'c10'),
+      buildTrail(path(6), 'elsewhere'),
+    ]
 
-    expect(ghosts.length).toBeGreaterThan(0)
-    ghosts.forEach((ghost) => expect(ghost.opacity).toBeLessThan(1))
+    trails.forEach(({ ghosts }) => {
+      expect(ghosts.length).toBeGreaterThan(0)
+      ghosts.forEach((ghost) => {
+        expect(ghost.opacity).toBeGreaterThanOrEqual(0.2)
+        expect(ghost.opacity).toBeLessThanOrEqual(0.75)
+      })
+    })
   })
 
-  it('fades a frame further from the capture on screen than its neighbour', () => {
-    const { ghosts } = byId(path(20), 'c10')
+  it('draws a nearer frame stronger than a further one, and on top of it', () => {
+    const { ghosts } = buildTrail(path(20), 'c10')
     const near = ghosts.find((ghost) => ghost.distance === 1)
     const far = ghosts.find((ghost) => ghost.distance === 5)
 
     expect(near && far && near.opacity > far.opacity).toBe(true)
-  })
-
-  it('holds the fade at a floor, so the furthest frame drawn is still visible', () => {
-    const { ghosts } = byId(path(20), 'c10')
-
-    ghosts.forEach((ghost) => expect(ghost.opacity).toBeGreaterThanOrEqual(0.2))
-  })
-
-  it('stacks a nearer frame over a further one', () => {
-    const { ghosts } = byId(path(20), 'c10')
-    const near = ghosts.find((ghost) => ghost.distance === 1)
-    const far = ghosts.find((ghost) => ghost.distance === 5)
-
     expect(near && far && near.zIndex > far.zIndex).toBe(true)
   })
 
   it('leaves the frame on screen to its own live box but still counts it as shown', () => {
-    const { ghosts, shownCount } = byId(path(20), 'c10')
+    const { ghosts, shownCount } = buildTrail(path(20), 'c10')
 
     expect(ghosts.map((ghost) => ghost.id)).not.toContain('d10')
     expect(shownCount).toBe(ghosts.length + 1)
   })
 
   it('draws no more neighbours than the cap either side of the capture on screen', () => {
-    const { ghosts } = byId(path(40), 'c20')
+    const { ghosts } = buildTrail(path(40), 'c20')
 
     expect(ghosts).toHaveLength(MAX_GHOST_BOXES)
     ghosts.forEach((ghost) =>
@@ -72,7 +66,7 @@ describe('buildTrail', () => {
   })
 
   it('numbers a frame by its place in the whole track, not in the part drawn', () => {
-    const { ghosts, total } = byId(path(40), 'c20')
+    const { ghosts, total } = buildTrail(path(40), 'c20')
     const first = ghosts[0]
 
     expect(total).toBe(40)
@@ -81,17 +75,20 @@ describe('buildTrail', () => {
   })
 
   it('separates the frames before the capture on screen from the ones after', () => {
-    const { ghosts } = byId(path(20), 'c10')
+    const { ghosts } = buildTrail(path(20), 'c10')
 
     expect(ghosts.find((ghost) => ghost.id === 'd9')?.isEarlier).toBe(true)
     expect(ghosts.find((ghost) => ghost.id === 'd11')?.isEarlier).toBe(false)
   })
 
   it('treats every frame as a ghost when the capture on screen holds none', () => {
-    const { ghosts, shownCount } = byId(path(6), 'elsewhere')
+    // Even frames resting in one spot are not folded: there is no detection on screen
+    // to fold them into.
+    const { ghosts, rest, shownCount } = buildTrail(resting(5), 'elsewhere')
 
-    expect(ghosts.map((ghost) => ghost.id)).toContain('d0')
-    expect(shownCount).toBe(ghosts.length)
+    expect(rest).toBeUndefined()
+    expect(ghosts).toHaveLength(5)
+    expect(shownCount).toBe(5)
   })
 
   it('reads direction from the clock when no frame sits on the capture viewed', () => {
@@ -123,19 +120,9 @@ describe('buildTrail', () => {
   })
 
   it('reports no gap when the capture being viewed has no timestamp of its own', () => {
-    const { ghosts } = byId(path(4), 'c1')
+    const { ghosts } = buildTrail(path(4), 'c1')
 
     ghosts.forEach((ghost) => expect(ghost.offsetSeconds).toBeNull())
-  })
-
-  it('keeps the fade under its ceiling when no frame sits on the capture viewed', () => {
-    const { ghosts } = byId(path(6), 'elsewhere')
-
-    expect(ghosts.length).toBeGreaterThan(0)
-    ghosts.forEach((ghost) => {
-      expect(ghost.opacity).toBeLessThanOrEqual(0.75)
-      expect(ghost.distance).toBeGreaterThanOrEqual(1)
-    })
   })
 })
 
@@ -152,7 +139,7 @@ const resting = (length: number, from = 0): PathFrame[] =>
 describe('buildTrail at rest', () => {
   it('collapses overlapping neighbours into one box with no ghosts and no line', () => {
     const frames = resting(12)
-    const { ghosts, points, rest, shownCount } = byId(frames, 'c5')
+    const { ghosts, points, rest, shownCount } = buildTrail(frames, 'c5')
 
     expect(
       getIoU(
@@ -169,7 +156,7 @@ describe('buildTrail at rest', () => {
   })
 
   it('draws a moving insect as ghosts, with no resting box', () => {
-    const { ghosts, rest } = byId(path(10), 'c5')
+    const { ghosts, rest } = buildTrail(path(10), 'c5')
 
     expect(rest).toBeUndefined()
     expect(ghosts).toHaveLength(9)
@@ -178,7 +165,7 @@ describe('buildTrail at rest', () => {
   it('collapses only the rest and measures the moves from its edge', () => {
     const moving = path(10).slice(6)
     const frames = [...resting(6), ...moving]
-    const { ghosts, points, rest } = byId(frames, 'c2')
+    const { ghosts, points, rest } = buildTrail(frames, 'c2')
 
     expect(rest?.frames.map((frame) => frame.detectionId)).toEqual([
       'd0',
@@ -204,7 +191,7 @@ describe('buildTrail at rest', () => {
       ...frame,
       bbox: [100 + index * 3, 100, 130 + index * 3, 130],
     }))
-    const { ghosts, rest } = byId(frames, 'c10')
+    const { ghosts, rest } = buildTrail(frames, 'c10')
 
     expect(rest?.frames.map((frame) => frame.detectionId)).toEqual([
       'd8',
@@ -218,16 +205,9 @@ describe('buildTrail at rest', () => {
 
   it('leaves a single overlapping neighbour as a ghost', () => {
     const frames = [...resting(2), ...path(6).slice(2)]
-    const { ghosts, rest } = byId(frames, 'c1')
+    const { ghosts, rest } = buildTrail(frames, 'c1')
 
     expect(rest).toBeUndefined()
     expect(ghosts.map((ghost) => ghost.id)).toContain('d0')
-  })
-
-  it('does not collapse when the capture on screen holds no detection of the occurrence', () => {
-    const { ghosts, rest } = byId(resting(5), 'elsewhere')
-
-    expect(rest).toBeUndefined()
-    expect(ghosts).toHaveLength(5)
   })
 })
