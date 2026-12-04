@@ -4316,6 +4316,25 @@ class TestOccurrenceDetailWithoutDetections(APITestCase):
             paged += [item["id"] for item in page["results"]]
         self.assertEqual(paged, expected)
 
+    @override_settings(CACHALOT_ENABLED=False)
+    def test_page_query_count_does_not_grow_with_page_size(self):
+        """Each frame's capture, classifications and permissions are loaded per page, not per detection."""
+        from django.core.cache import caches
+        from django.test.utils import CaptureQueriesContext
+
+        def count(limit: int) -> int:
+            caches["default"].clear()
+            with CaptureQueriesContext(connection) as ctx:
+                self._get(
+                    f"/api/v2/detections/?project_id={self.project.pk}&occurrence={self.occurrence.pk}&limit={limit}"
+                )
+            return len(ctx.captured_queries)
+
+        # The first request also resolves the user's permissions, which are then reused. Two page sizes
+        # requested for the first time after it must cost the same.
+        count(5)
+        self.assertEqual(count(2), count(4))
+
     def test_track_is_available_for_an_occurrence_the_defaults_hide(self):
         self.project.default_filters_score_threshold = 1.0
         self.project.save()

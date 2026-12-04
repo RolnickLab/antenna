@@ -97,6 +97,7 @@ from .serializers import (
     OccurrenceDetailSerializer,
     OccurrenceListSerializer,
     OccurrenceSerializer,
+    OccurrenceTrackItemSerializer,
     PageListSerializer,
     PageSerializer,
     ProjectListSerializer,
@@ -1612,7 +1613,9 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
     def list(self, request, *args, **kwargs):
         return super().list(request, *args, **kwargs)
 
-    @extend_schema(parameters=[project_id_doc_param], filters=False)
+    @extend_schema(
+        parameters=[project_id_doc_param], filters=False, responses=OccurrenceTrackItemSerializer(many=True)
+    )
     @action(detail=True, methods=["get"], name="track", pagination_class=None, filter_backends=[])
     def track(self, request: Request, pk=None) -> Response:
         """Every detection of this occurrence in capture order, with only its position and capture.

@@ -1,4 +1,5 @@
 import { getFormatedTimeString } from 'utils/date/getFormatedTimeString/getFormatedTimeString'
+import { STRING, translate } from 'utils/language'
 import { getUserLabel } from 'utils/user/getUserLabel'
 import { UserPermission } from 'utils/user/types'
 import { Algorithm } from './algorithm'
@@ -122,10 +123,15 @@ export class OccurrenceDetails extends Occurrence {
  */
 export const convertDetectionInfo = (detection: any) => {
   const classification = detection?.classifications?.[0]
-  let label = 'No classification'
+  let label = translate(STRING.DETECTION_NO_CLASSIFICATION)
 
   if (classification) {
-    label = `${classification.taxon.name} (${classification.score.toFixed(2)})`
+    // A classification can lack a taxon or a score; show what it has.
+    const name = classification.taxon?.name ?? translate(STRING.UNKNOWN)
+    label =
+      typeof classification.score === 'number'
+        ? `${name} (${classification.score.toFixed(2)})`
+        : name
   }
 
   return {

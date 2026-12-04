@@ -73,7 +73,12 @@ export const OccurrenceDetails = ({
 
   const [detectionsPage, setDetectionsPage] = useState(0)
   // A dialog can show another occurrence in the same component; start it on its first page.
-  useEffect(() => setDetectionsPage(0), [occurrence.id])
+  // Keep the last known count while a page loads or fails, so the pager stays and a reader can go back.
+  const knownTotal = useRef(0)
+  useEffect(() => {
+    setDetectionsPage(0)
+    knownTotal.current = 0
+  }, [occurrence.id])
   const {
     detections,
     total: detectionsTotal,
@@ -83,7 +88,11 @@ export const OccurrenceDetails = ({
     page: detectionsPage,
     projectId,
   })
-  const detectionsPageCount = Math.ceil(detectionsTotal / DETECTIONS_PER_PAGE)
+  if (detectionsTotal) {
+    knownTotal.current = detectionsTotal
+  }
+  const shownTotal = detectionsTotal || knownTotal.current
+  const detectionsPageCount = Math.ceil(shownTotal / DETECTIONS_PER_PAGE)
 
   const blueprintItems = useMemo(
     () =>
@@ -315,9 +324,9 @@ export const OccurrenceDetails = ({
                       start: detectionsPage * DETECTIONS_PER_PAGE + 1,
                       end: Math.min(
                         (detectionsPage + 1) * DETECTIONS_PER_PAGE,
-                        detectionsTotal
+                        shownTotal
                       ),
-                      total: detectionsTotal,
+                      total: shownTotal,
                     })}
                   </span>
                   <div className="flex items-center gap-1">

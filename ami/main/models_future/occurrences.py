@@ -278,6 +278,7 @@ def detection_image_urls(occurrence_id: int, limit: int | None) -> list[str]:
         Detection.objects.valid()
         .filter(occurrence_id=occurrence_id)
         .exclude(path=None)
+        .exclude(path="")
         .order_by("-timestamp", "-pk")
         .values_list("path", flat=True)
     )

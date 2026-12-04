@@ -1702,6 +1702,22 @@ class OccurrenceSerializer(OccurrenceListSerializer):
         ]
 
 
+class OccurrenceTrackCaptureSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    width = serializers.IntegerField(allow_null=True)
+    height = serializers.IntegerField(allow_null=True)
+
+
+class OccurrenceTrackItemSerializer(serializers.Serializer):
+    """One detection in ``/occurrences/<id>/track/``. Documents the response; the view builds it with values()."""
+
+    id = serializers.IntegerField()
+    timestamp = serializers.DateTimeField(allow_null=True)
+    bbox = serializers.ListField(child=serializers.FloatField(), allow_null=True)
+    url = serializers.CharField(allow_null=True)
+    capture = OccurrenceTrackCaptureSerializer(allow_null=True)
+
+
 class OccurrenceDetailSerializer(OccurrenceSerializer):
     """One occurrence without its detections, so it opens fast however long the track is.
 
