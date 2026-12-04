@@ -22,7 +22,6 @@ from ami.main.models import (
     TaxonRank,
     group_images_into_events,
 )
-from ami.ml.classification_arrays import logits_are_probabilities
 from ami.ml.models import Algorithm, AlgorithmCategoryMap, Pipeline, ProcessingService
 from ami.ml.models.pipeline import (
     collect_images,
@@ -415,15 +414,20 @@ class TestPipelineWithProcessingService(TestCase):
         # Ensure that the scores and labels are aligned
         pipeline = self.processing_service_instance.pipelines.all().get(slug="random-detection-random-species")
         pipeline_response = pipeline.process_images(self.test_images, project_id=self.project.pk)
+        # Replace the service's random logits with real-looking logits (some negative, so they
+        # can never look like probabilities) that keep the same top class, and send their softmax
+        # as the scores. The scores are then redundant and must not be stored.
+        for detection_resp in pipeline_response.detections:
+            for clf_resp in detection_resp.classifications:
+                if clf_resp.scores:
+                    clf_resp.logits = [10.0 * s - 5.0 for s in clf_resp.scores]
+                    clf_resp.scores = softmax(clf_resp.logits).tolist()
         results = save_results(pipeline_response, return_created=True)
         assert results is not None, "Expected results to be returned in a PipelineSaveResults object"
         assert results.classifications, "Expected classifications to be returned in the results"
         for classification in results.classifications:
-            # Scores equal softmax(logits) for this classifier, so only the logits are stored,
-            # except when the random logits happen to look like probabilities.
             assert classification.logits
-            if not logits_are_probabilities(classification.logits):
-                assert classification.scores is None
+            assert classification.scores is None
             taxa_with_scores = list(classification.predictions_with_taxa(sort=True))
             assert taxa_with_scores
             self.assertAlmostEqual(classification.score, taxa_with_scores[0][1], places=6)
@@ -2376,11 +2380,12 @@ class TestOccurrenceAlgorithmChoices(AlgorithmProjectTestBase):
 class TestClassificationArraysOnRerun(TestCase):
     """A re-run of an existing classification keeps only one copy of its per-class arrays."""
 
-    def setUp(self):
+    @classmethod
+    def setUpTestData(cls):
         project = Project.objects.create(name="Rerun arrays project")
         deployment = Deployment.objects.create(project=project, name="dep")
         image = SourceImage.objects.create(deployment=deployment, project=project, path="rerun-arrays.jpg")
-        self.detection = Detection.objects.create(source_image=image, bbox=[0, 0, 1, 1])
+        cls.detection = Detection.objects.create(source_image=image, bbox=[0, 0, 1, 1])
         labels = ["Rerun alpha", "Rerun beta", "Rerun gamma"]
         category_map = AlgorithmCategoryMap.objects.create(
             data=[{"index": i, "label": label} for i, label in enumerate(labels)], labels=labels, version="v1"
@@ -2388,13 +2393,13 @@ class TestClassificationArraysOnRerun(TestCase):
         algorithm = Algorithm.objects.create(
             name="Rerun classifier", key="rerun-classifier", task_type="classification", category_map=category_map
         )
-        self.algorithms = {algorithm.key: algorithm}
-        self.logits = [1.0, 4.0, 2.0]
-        self.scores = softmax(self.logits).tolist()
-        self.response = ClassificationResponse(
+        cls.algorithms = {algorithm.key: algorithm}
+        cls.logits = [1.0, 4.0, 2.0]
+        cls.scores = softmax(cls.logits).tolist()
+        cls.response = ClassificationResponse(
             classification="Rerun beta",
-            scores=self.scores,
-            logits=self.logits,
+            scores=cls.scores,
+            logits=cls.logits,
             algorithm=AlgorithmReference(name=algorithm.name, key=algorithm.key),
             timestamp=datetime.datetime.now(),
         )

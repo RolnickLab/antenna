@@ -31,24 +31,20 @@ class TestArraysToStore(SimpleTestCase):
         calibrated = softmax([x / 1.5 for x in logits]).tolist()
         self.assertEqual(arrays_to_store(calibrated, logits), (calibrated, logits))
 
-    def test_scores_kept_without_logits(self):
-        self.assertEqual(arrays_to_store([0.9], None), ([0.9], None))
-
-    def test_arrays_of_different_lengths_are_kept(self):
-        self.assertEqual(arrays_to_store([0.4, 0.6], [1.0, 2.0, 3.0]), ([0.4, 0.6], [1.0, 2.0, 3.0]))
-
-    def test_empty_arrays_are_not_stored(self):
-        self.assertEqual(arrays_to_store([], []), (None, None))
+    def test_arrays_kept_as_sent_when_they_cannot_be_compared(self):
+        """Without both arrays at the same length there is nothing to deduplicate; empty arrays become NULL."""
+        cases = [
+            ("scores without logits", [0.9], None, ([0.9], None)),
+            ("different lengths", [0.4, 0.6], [1.0, 2.0, 3.0], ([0.4, 0.6], [1.0, 2.0, 3.0])),
+            ("empty arrays", [], [], (None, None)),
+        ]
+        for name, scores, logits, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(arrays_to_store(scores, logits), expected)
 
 
 class TestProbabilities(SimpleTestCase):
     """A classification reports its probabilities whichever array it stores."""
-
-    def test_softmax_of_logits_when_scores_are_not_stored(self):
-        clf = Classification(scores=None, logits=[1.0, 3.0, 2.0])
-        top = list(clf.top_scores_with_index(2))
-        self.assertEqual([index for index, _ in top], [1, 2])
-        self.assertAlmostEqual(top[0][1], softmax([1.0, 3.0, 2.0])[1], places=12)
 
     def test_logits_take_precedence_over_stored_scores(self):
         """The logits are the primary source, so calibrated scores stored beside them are not read."""
@@ -56,24 +52,31 @@ class TestProbabilities(SimpleTestCase):
         for value, expected in zip(got, softmax([1.0, 3.0, 2.0])):
             self.assertAlmostEqual(value, expected, places=12)
 
-    def test_stored_scores_used_without_logits(self):
-        self.assertEqual(class_probabilities(None, [0.7, 0.2, 0.1]), [0.7, 0.2, 0.1])
-
-    def test_logits_that_are_probabilities_are_used_as_is(self):
-        self.assertEqual(class_probabilities([0.2, 0.8], None), [0.2, 0.8])
-
-    def test_stored_scores_used_when_logits_look_like_probabilities(self):
-        """Both arrays are kept only when they differ, so the logits are then real and the scores win."""
-        scores = softmax([0.2, 0.3, 0.5]).tolist()
-        self.assertEqual(class_probabilities([0.2, 0.3, 0.5], scores), scores)
-
-    def test_empty_without_either_array(self):
-        self.assertEqual(class_probabilities(None, None), [])
+    def test_arrays_read_as_they_are_when_softmax_does_not_apply(self):
+        """Stored values are returned unchanged when there are no real logits to apply softmax to."""
+        prob_scores = softmax([0.2, 0.3, 0.5]).tolist()
+        cases = [
+            ("stored scores without logits", None, [0.7, 0.2, 0.1], [0.7, 0.2, 0.1]),
+            ("logits that are probabilities", [0.2, 0.8], None, [0.2, 0.8]),
+            # Both arrays are kept only when they differ, so the logits are then real and the scores win.
+            ("scores beside logits that look like probabilities", [0.2, 0.3, 0.5], prob_scores, prob_scores),
+            ("neither array", None, None, []),
+        ]
+        for name, logits, scores, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(class_probabilities(logits, scores), expected)
 
     def test_api_returns_scores_computed_from_logits(self):
-        """The API's ``scores`` field stays filled for a row that stores only logits."""
-        clf = Classification(scores=None, logits=[1.0, 3.0, 2.0])
+        """A row that stores only logits still reports sorted top scores and a filled API ``scores`` field."""
+        logits = [1.0, 3.0, 2.0]
+        expected = softmax(logits)
+        clf = Classification(scores=None, logits=logits)
+
+        top = list(clf.top_scores_with_index(2))
+        self.assertEqual([index for index, _ in top], [1, 2])
+        self.assertAlmostEqual(top[0][1], expected[1], places=12)
+
         api_scores = ClassificationSerializer().get_scores(clf)
         self.assertEqual(len(api_scores), 3)
-        for got, expected in zip(api_scores, softmax([1.0, 3.0, 2.0])):
-            self.assertAlmostEqual(got, expected, places=12)
+        for got, want in zip(api_scores, expected):
+            self.assertAlmostEqual(got, want, places=12)
