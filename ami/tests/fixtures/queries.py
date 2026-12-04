@@ -1,17 +1,9 @@
-import contextlib
+"""Test helpers for query-count assertions.
 
-from cachalot.api import cachalot_disabled
+``no_query_cache()`` lives in ``ami/utils/query_cache.py`` because production code uses it too.
+It is re-exported here so that existing test imports keep working.
+"""
 
+from ami.utils.query_cache import no_query_cache
 
-@contextlib.contextmanager
-def no_query_cache():
-    """``cachalot_disabled()`` that is restored even when the block raises, so one failing test stays one.
-
-    Use it around query-count assertions, which the query cache would otherwise hide.
-    """
-    context = cachalot_disabled()
-    context.__enter__()
-    try:
-        yield
-    finally:
-        context.__exit__(None, None, None)
+__all__ = ["no_query_cache"]
