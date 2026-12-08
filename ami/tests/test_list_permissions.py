@@ -187,14 +187,25 @@ class ListPermissionTests(ListPermissionsTestBase):
                 "superuser": {"update"},
             },
         )
-        # Only the author or a project manager may delete an identification.
+        # Only the author, a project manager or a superuser may delete an identification,
+        # as Identification.check_permission("destroy") enforces.
         for role, user in self.roles().items():
             with self.subTest(role=role, nested="identifications"):
                 for row in self.get_as(user, url.format(self.project.pk))["results"]:
                     for identification in row["identifications"]:
                         is_author = user is not None and identification["user"]["id"] == user.pk
-                        can_delete = role == "manager" or is_author
+                        can_delete = role in ("manager", "superuser") or is_author
                         self.assertEqual(set(identification["user_permissions"]), {"delete"} if can_delete else set())
+
+    def test_superuser_delete_hint_matches_what_the_server_allows(self):
+        """The occurrence detail offers delete on another user's identification only if the API allows it."""
+        identification = Identification.objects.filter(occurrence__project=self.project, user=self.member).first()
+        self.client.force_authenticate(self.superuser)
+        detail = self.client.get(f"/api/v2/occurrences/{identification.occurrence_id}/?project_id={self.project.pk}")
+        nested = {row["id"]: set(row["user_permissions"]) for row in detail.json()["identifications"]}
+        self.assertIn("delete", nested[identification.pk])
+        response = self.client.delete(f"/api/v2/identifications/{identification.pk}/")
+        self.assertIn(response.status_code, (200, 204))
 
     def test_projects(self):
         url = "/api/v2/projects/"
