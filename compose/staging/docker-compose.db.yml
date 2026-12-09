@@ -29,7 +29,7 @@ services:
       context: ../../
       dockerfile: ./compose/local/postgres/Dockerfile
     volumes:
-      - staging_postgres_data:/var/lib/postgresql/data
+      - staging_postgres_data:/var/lib/postgresql
       - ../../data/db/snapshots:/backups
     env_file:
       - ../../.envs/.production/.postgres
