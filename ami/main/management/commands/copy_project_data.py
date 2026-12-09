@@ -19,6 +19,7 @@ Usage:
     python manage.py copy_project_data --project 20 --exclude-deployments 75,76 --execute
 """
 
+import csv
 import dataclasses
 import logging
 import os
@@ -60,6 +61,9 @@ SOURCE_URL_ENV = "SOURCE_DATABASE_URL"
 # Storage sources hold credentials, and jobs and post-processing results describe runs on the
 # source instance. Captures keep their own public URLs, so images still load without the source.
 SKIPPED_MODELS = "S3StorageSource, Job, AlgorithmResult, SourceImageUpload, Tag, ProcessingService"
+
+# Models whose old and new ids are written by --id-map, so earlier results can be matched to the copy.
+ID_MAP_MODELS = [Project, Deployment, Event, SourceImage, SourceImageCollection, Occurrence, Detection, Identification]
 
 ProjectIncludeTaxa = Project.default_filters_include_taxa.through
 ProjectExcludeTaxa = Project.default_filters_exclude_taxa.through
@@ -112,20 +116,17 @@ def build_steps(with_users: bool) -> list[Step]:
         Step(Deployment, lambda r: Deployment.objects.filter(pk__in=r.deployment_ids)),
         Step(Device, lambda r: Device.objects.filter(pk__in=r.staged_values(Deployment, "device_id"))),
         Step(Site, lambda r: Site.objects.filter(pk__in=r.staged_values(Deployment, "research_site_id"))),
-        Step(Event, lambda r: Event.objects.filter(deployment_id__in=r.deployment_ids)),
-        Step(SourceImage, lambda r: SourceImage.objects.filter(deployment_id__in=r.deployment_ids)),
-        Step(Occurrence, lambda r: Occurrence.objects.filter(deployment_id__in=r.deployment_ids)),
-        Step(Detection, lambda r: Detection.objects.filter(source_image__deployment_id__in=r.deployment_ids)),
-        Step(
-            Classification,
-            lambda r: Classification.objects.filter(detection__source_image__deployment_id__in=r.deployment_ids),
-        ),
-        Step(Identification, lambda r: Identification.objects.filter(occurrence__deployment_id__in=r.deployment_ids)),
-        Step(SourceImageCollection, lambda r: SourceImageCollection.objects.filter(project_id=r.project_id)),
+        Step(Event, lambda r: Event.objects.filter(r.events_q())),
+        Step(SourceImage, lambda r: SourceImage.objects.filter(r.captures_q())),
+        Step(Occurrence, lambda r: Occurrence.objects.filter(r.occurrences_q())),
+        Step(Detection, lambda r: Detection.objects.filter(r.captures_q("source_image__"))),
+        Step(Classification, lambda r: Classification.objects.filter(r.captures_q("detection__source_image__"))),
+        Step(Identification, lambda r: Identification.objects.filter(r.occurrences_q("occurrence__"))),
+        Step(SourceImageCollection, lambda r: SourceImageCollection.objects.filter(r.collections_q())),
         Step(
             CollectionImages,
             lambda r: CollectionImages.objects.filter(
-                sourceimagecollection__project_id=r.project_id, sourceimage__deployment_id__in=r.deployment_ids
+                r.collections_q("sourceimagecollection__"), r.captures_q("sourceimage__")
             ),
         ),
         Step(
@@ -184,13 +185,62 @@ def build_steps(with_users: bool) -> list[Step]:
 class CopyRun:
     """State shared by the steps of one copy: the two connections and the selection."""
 
-    def __init__(self, source: psycopg.Connection, project_id: int, deployment_ids: list[int], steps: list[Step]):
+    def __init__(
+        self,
+        source: psycopg.Connection,
+        project_id: int,
+        deployment_ids: list[int],
+        steps: list[Step],
+        collection_id: int | None = None,
+    ):
         self.source = source
         self.project_id = project_id
         self.deployment_ids = deployment_ids
+        # With a capture set, only its captures and the rows that hang off them are copied.
+        self.collection_id = collection_id
         self.steps = steps
         self.by_model = {step.model: step for step in steps}
         self.staged_tables: set[type[models.Model]] = set()
+
+    def captures_q(self, prefix: str = "") -> Q:
+        q = Q(**{f"{prefix}deployment_id__in": self.deployment_ids})
+        if self.collection_id:
+            q &= Q(**{f"{prefix}collections": self.collection_id})
+        return q
+
+    def events_q(self) -> Q:
+        if self.collection_id:
+            return Q(pk__in=SourceImage.objects.filter(self.captures_q()).values("event_id"))
+        return Q(deployment_id__in=self.deployment_ids)
+
+    def occurrences_q(self, prefix: str = "") -> Q:
+        if self.collection_id:
+            detections = Detection.objects.filter(self.captures_q("source_image__"), occurrence__isnull=False)
+            return Q(**{f"{prefix}pk__in": detections.values("occurrence_id")})
+        return Q(**{f"{prefix}deployment_id__in": self.deployment_ids})
+
+    def collections_q(self, prefix: str = "") -> Q:
+        if self.collection_id:
+            return Q(**{f"{prefix}pk": self.collection_id})
+        return Q(**{f"{prefix}project_id": self.project_id})
+
+    def write_id_map(self, path: str) -> int:
+        """Write a CSV of (model, source id, target id) for the rows a benchmark is keyed on."""
+        rows = 0
+        with open(path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["model", "source_id", "target_id"])
+            for model in ID_MAP_MODELS:
+                for old, new in sorted(self.staged_pairs(model)):
+                    writer.writerow([model._meta.label, old, new])
+                    rows += 1
+        return rows
+
+    def staged_pairs(self, model: type[models.Model]) -> list[tuple[int, int]]:
+        pk = model._meta.pk.column
+        with connection.cursor() as cursor:
+            cursor.execute(f'SELECT "{pk}", _new_id FROM "{self.by_model[model].staging}"')
+            return cursor.fetchall()
 
     def source_sql(self, qs: QuerySet, columns: list[str]) -> str | None:
         """Compile a queryset to a literal SQL statement for the source connection, or None if it is empty."""
@@ -427,6 +477,14 @@ class Command(BaseCommand):
             action="store_true",
             help="Also copy the project members, owner and identifiers, as accounts that cannot log in",
         )
+        parser.add_argument(
+            "--collection",
+            type=int,
+            help="Copy only this capture set: its captures, their events, detections, classifications, "
+            "occurrences and identifications, and the deployments they belong to",
+        )
+        parser.add_argument("--name", type=str, help="Name for the new project (default: the source project's name)")
+        parser.add_argument("--id-map", type=str, help="Write a CSV mapping source ids to new ids to this path")
         parser.add_argument("--execute", action="store_true", help="Copy the data. Without it, only report counts")
 
     def handle(self, *args, **options):
@@ -440,9 +498,10 @@ class Command(BaseCommand):
         source = connect_source(url)
         try:
             check_source_columns(source, steps)
-            run = CopyRun(source, options["project"], self.select_deployments(source, options), steps)
+            collection_id = options.get("collection")
+            run = CopyRun(source, options["project"], self.select_deployments(source, options), steps, collection_id)
             if options["execute"]:
-                self.copy(run)
+                self.copy(run, name=options.get("name"), id_map=options.get("id_map"))
             else:
                 self.report(run)
         finally:
@@ -465,6 +524,9 @@ class Command(BaseCommand):
         self.stdout.write(f"Source project {project_id}: {row[0]} ({len(available)} deployments)")
 
         wanted = parse_ids(options.get("deployments"), "--deployments")
+        collection_id = options.get("collection")
+        if collection_id:
+            wanted = self.collection_deployments(source, project_id, collection_id, wanted)
         excluded = parse_ids(options.get("exclude_deployments"), "--exclude-deployments")
         unknown = sorted(set(wanted + excluded) - set(available))
         if unknown:
@@ -475,6 +537,27 @@ class Command(BaseCommand):
         for dep_id, name in available.items():
             self.stdout.write(f"  [{'x' if dep_id in chosen else ' '}] {dep_id}: {name}")
         return chosen
+
+    def collection_deployments(
+        self, source: psycopg.Connection, project_id: int, collection_id: int, wanted: list[int]
+    ) -> list[int]:
+        """The deployments that hold the capture set's captures, narrowed to --deployments if given."""
+        collection = SourceImageCollection._meta.db_table
+        images = SourceImage._meta.db_table
+        with source.cursor() as cursor:
+            cursor.execute(f'SELECT project_id FROM "{collection}" WHERE id = %s', [collection_id])  # nosec
+            row = cursor.fetchone()
+            if not row or row[0] != project_id:
+                raise CommandError(f"Capture set {collection_id} is not in source project {project_id}.")
+            cursor.execute(
+                f'SELECT DISTINCT i.deployment_id FROM "{images}" i JOIN "{CollectionImages._meta.db_table}" c '
+                "ON c.sourceimage_id = i.id WHERE c.sourceimagecollection_id = %s",  # nosec: table names only
+                [collection_id],
+            )
+            found = sorted(r[0] for r in cursor.fetchall() if r[0] is not None)
+        if not found:
+            raise CommandError(f"Capture set {collection_id} has no captures with a deployment.")
+        return [d for d in found if d in wanted] if wanted else found
 
     def report(self, run: CopyRun) -> None:
         """Dry run: count the directly selected rows and estimate the classification score sizes."""
@@ -517,7 +600,7 @@ class Command(BaseCommand):
                     roles[role_name].assign_user(users[user_ids[source_user_id]], project)
         self.stdout.write(f"Assigned {len(source_roles)} project roles to copied users.")
 
-    def copy(self, run: CopyRun) -> None:
+    def copy(self, run: CopyRun, name: str | None = None, id_map: str | None = None) -> None:
         with transaction.atomic():
             self.stdout.write("\nReading from the source:")
             for step in run.steps:
@@ -544,7 +627,14 @@ class Command(BaseCommand):
                 taxon.save(update_fields=["parents_json"])
 
             project = Project.objects.get(pk=run.staged_column(Project, "_new_id")[0])
+            if name:
+                # update() rather than save(): the copy is written raw, so skip the save() side effects.
+                Project.objects.filter(pk=project.pk).update(name=name)
+                project.refresh_from_db(fields=["name"])
             self.assign_roles(run, project, source_roles)
+            if id_map:
+                rows = run.write_id_map(id_map)
+                self.stdout.write(f"Wrote {rows:,} id pairs to {id_map}")
         self.stdout.write(self.style.SUCCESS(f"\nCopied into project {project.pk}: {project.name}"))
         self.stdout.write(
             f"Not copied, and set to NULL where referenced: {SKIPPED_MODELS}. "
