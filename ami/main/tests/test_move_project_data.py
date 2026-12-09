@@ -31,6 +31,7 @@ from ami.main.models import (
     TaxonRank,
     group_images_into_events,
 )
+from ami.ml.models import Algorithm, AlgorithmResult
 from ami.ml.models.pipeline import Pipeline
 from ami.ml.models.project_pipeline_config import ProjectPipelineConfig
 from ami.users.models import User
@@ -257,6 +258,19 @@ class TestMoveToExistingProject(MoveProjectDataSetupMixin, TestCase):
 
         self.assertEqual(Job.objects.filter(deployment=self.deployment, project=self.target_project).count(), 1)
         self.assertEqual(Job.objects.filter(deployment=self.deployment, project=self.source_project).count(), 0)
+
+    def test_algorithm_results_moved(self):
+        """Algorithm results on moved occurrences follow them, so they stay visible in the target project."""
+        algorithm = Algorithm.objects.create(name="Size filter", key=f"size-filter-{_uid()}")
+        AlgorithmResult.objects.record(
+            occurrence=self.occurrences[0], algorithm=algorithm, kind="size_filter", data={"relative_size": 0.001}
+        )
+
+        _run_command(*self._base_args(), "--target-project", str(self.target_project.pk), "--execute")
+
+        self.assertEqual(
+            AlgorithmResult.objects.get(occurrence=self.occurrences[0]).project_id, self.target_project.pk
+        )
 
 
 class TestDryRun(MoveProjectDataSetupMixin, TestCase):
