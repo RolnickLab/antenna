@@ -9,7 +9,10 @@ the target, so the copy must reuse them rather than duplicate them. TransactionT
 because the read-only connection only sees committed rows.
 """
 
+import csv
 import os
+import shutil
+import tempfile
 from io import StringIO
 from unittest.mock import patch
 
@@ -239,3 +242,63 @@ class TestCopyProjectData(TransactionTestCase):
         finally:
             source.close()
         self.assertTrue(Deployment.objects.filter(pk=self.kept.pk).exists())
+
+
+class TestCopyCaptureSet(TransactionTestCase):
+    """Copying one capture set, the way a benchmark is split into its own project."""
+
+    # Same fixture and helper as above, without re-running the whole-project tests.
+    copy = TestCopyProjectData.copy
+
+    def setUp(self):
+        TestCopyProjectData.setUp(self)
+        # One night of the kept deployment and one of the left-out deployment, two captures each.
+        nights = [
+            SourceImage.objects.filter(deployment=deployment).order_by("timestamp").first().event
+            for deployment in (self.kept, self.left_out)
+        ]
+        self.set_images = list(SourceImage.objects.filter(event__in=nights))
+        self.collection = SourceImageCollection.objects.create(name="Benchmark", project=self.project)
+        self.collection.images.set(self.set_images)
+        self.set_occurrences = set(
+            Detection.objects.filter(source_image__in=self.set_images).values_list("occurrence_id", flat=True)
+        )
+        self.set_occurrences.discard(None)
+
+    def test_copies_only_the_capture_set(self):
+        id_map = os.path.join(self.id_map_dir(), "ids.csv")
+        self.copy("--collection", str(self.collection.pk), "--name", "Benchmark copy", "--id-map", id_map)
+
+        copy = Project.objects.get(name="Benchmark copy")
+        self.assertEqual(SourceImage.objects.filter(project=copy).count(), len(self.set_images))
+        self.assertEqual(
+            Detection.objects.filter(source_image__project=copy).count(),
+            Detection.objects.filter(source_image__in=self.set_images).count(),
+        )
+        self.assertEqual(Occurrence.objects.filter(project=copy).count(), len(self.set_occurrences))
+        self.assertEqual(
+            Identification.objects.filter(occurrence__project=copy).count(),
+            Identification.objects.filter(occurrence__in=self.set_occurrences).count(),
+        )
+        self.assertEqual(copy.deployments.count(), 2)
+        self.assertEqual(Event.objects.filter(project=copy).count(), 2)
+        collection = SourceImageCollection.objects.get(project=copy)
+        self.assertEqual(collection.images.count(), len(self.set_images))
+        self.assertEqual(per_deployment_counts(self.all_deployment_ids), self.source_counts)
+
+        with open(id_map) as f:
+            rows = list(csv.DictReader(f))
+        mapped = {int(r["source_id"]): int(r["target_id"]) for r in rows if r["model"] == "main.Occurrence"}
+        self.assertEqual(set(mapped), self.set_occurrences)
+        self.assertEqual(Occurrence.objects.filter(pk__in=mapped.values(), project=copy).count(), len(mapped))
+
+    def test_rejects_capture_set_from_another_project(self):
+        other_project, _ = setup_test_project(reuse=False)
+        other = SourceImageCollection.objects.create(name="Other", project=other_project)
+        with self.assertRaises(CommandError):
+            self.copy("--collection", str(other.pk), execute=False)
+
+    def id_map_dir(self) -> str:
+        path = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, path)
+        return path
