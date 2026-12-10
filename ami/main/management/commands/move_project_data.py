@@ -37,7 +37,7 @@ from ami.main.models import (
     SourceImageCollection,
     TaxaList,
 )
-from ami.ml.models import ProjectPipelineConfig
+from ami.ml.models import AlgorithmResult, ProjectPipelineConfig
 
 logger = logging.getLogger(__name__)
 
@@ -521,6 +521,12 @@ class Command(BaseCommand):
             job_count = Job.objects.filter(deployment_id__in=deployment_ids).update(project_id=target_id)
             self.log(f"  [move-jobs] Updated {job_count:,} Jobs")
 
+            # AlgorithmResult copies its occurrence's project for permission checks (#1461), so it moves too.
+            result_count = AlgorithmResult.objects.filter(occurrence__deployment_id__in=deployment_ids).update(
+                project_id=target_id
+            )
+            self.log(f"  [move-algorithm-results] Updated {result_count:,} AlgorithmResults")
+
             # Handle collections
             collection_clone_map: dict[int, int] = {}
             for coll, target_count, other_count in mixed_collections:
@@ -698,6 +704,7 @@ class Command(BaseCommand):
                 ("SourceImages", SourceImage, "deployment_id__in"),
                 ("Occurrences", Occurrence, "deployment_id__in"),
                 ("Jobs", Job, "deployment_id__in"),
+                ("AlgorithmResults", AlgorithmResult, "occurrence__deployment_id__in"),
             ]:
                 bad = model_cls.objects.filter(**{filter_field: deployment_ids}).exclude(project_id=target_id).count()
                 if bad:
