@@ -20,7 +20,7 @@ canonical but was undocumented.
 | Dropdown / filter choices | `SourceImageCollectionViewSet.choices` (`ami/main/api/views.py:1024`), `JobViewSet.choices` (`ami/jobs/views.py:263`), `station_ref_choices` for devices and sites (`ami/main/api/views.py:2614`); UI routes `*_CHOICES` in `ui/src/data-services/constants.ts` | Any picker or filter options. A `@action(detail=False)` named `choices` that requires `project_id`, returns a slim name serializer, and caps one response with `ChoicesPagination` (`:941`). Don't add a query-param mode to the general list endpoint: it inherits the full serializer and its fields |
 | API responses | DRF serializers | Not hand-built dict responses |
 | Test data | `ami/tests/fixtures/` (main.py, images.py, ml.py), `ami/users/tests/factories.py` | Use fixtures/factories, not manual model instantiation |
-| Query-count assertion | `ami/ml/tests.py:1006` | `assertNumQueries` example — pair with a multi-row fixture |
+| Query-count assertion | `test_query_count_does_not_grow_with_the_number_of_jobs` in `ami/jobs/tests/test_jobs.py` | `assertNumQueries` inside `no_query_cache()` (`ami/utils/query_cache.py`), with the same count at two list sizes |
 | Permission matrix test | `ami/main/tests.py:1532-1590` | Template: owner / member / other-user tests asserting 200/403 per endpoint action |
 | `update_calculated_fields()` | `ami/base/models.py:165` (usage: `ami/tests/fixtures/main.py:166`) | Refresh cached aggregates after related-data changes / bulk operations |
 

@@ -49,7 +49,6 @@ services:
 
   nats:
     image: nats:2.10-alpine
-    container_name: ami_ci_nats
     hostname: nats
     command: ["-js", "-m", "8222"] # Enable JetStream and monitoring
     healthcheck:
