@@ -1610,13 +1610,18 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         visible = Occurrence.objects.visible_for_user(self.request.user).valid().filter(project=project)
         if not visible.filter(pk=seed_id).exists():
             raise api_exceptions.ValidationError({"similar_to": f"Occurrence #{seed_id} is not in this project."})
-        seed_vector = representative_embeddings(seed_id, algorithm_id).values_list("vector", flat=True).first()
-        if seed_vector is None:
+        seed = (
+            representative_embeddings(seed_id, algorithm_id)
+            .values_list("vector", "algorithm__embedding_dimensions")
+            .first()
+        )
+        if seed is None:
             raise api_exceptions.ValidationError(
                 {"similar_to": f"Occurrence #{seed_id} has no feature vector from algorithm #{algorithm_id}."}
             )
+        seed_vector, dimensions = seed
         distance = models.F("visual_distance")
-        return qs.with_visual_similarity(seed_vector, algorithm_id).order_by(  # type: ignore[attr-defined]
+        return qs.with_visual_similarity(seed_vector, algorithm_id, dimensions).order_by(  # type: ignore[attr-defined]
             distance.desc(nulls_last=True) if descending else distance.asc(nulls_last=True), "-pk"
         )
 

@@ -407,7 +407,7 @@ class OccurrenceQuerySet(BaseQuerySet):
     def with_detections_count(self):
         return self.annotate(detections_count=models.Count("detections", distinct=True))
 
-    def with_visual_similarity(self, seed_vector, algorithm_id: int):
+    def with_visual_similarity(self, seed_vector, algorithm_id: int, dimensions: int):
         """Annotate ``visual_distance``: the cosine distance from ``seed_vector`` to each occurrence's vector.
 
         The occurrence's vector is its representative detection's (see
@@ -415,13 +415,14 @@ class OccurrenceQuerySet(BaseQuerySet):
         different algorithms are meaningless. NULL for an occurrence without such a vector, so an
         ascending ``nulls_last`` ordering puts the most similar first and vector-less ones last.
         The distance is computed inside the subquery, so the aggregate annotations' GROUP BY
-        evaluates it once per occurrence rather than once per joined detection.
+        evaluates it once per occurrence rather than once per joined detection. ``dimensions`` is
+        the algorithm's declared length; see ``vector_at_length``.
         """
-        from ami.ml.embeddings.reader import representative_embeddings
+        from ami.ml.embeddings.reader import representative_embeddings, vector_at_length
 
         nearest = (
             representative_embeddings(OuterRef("pk"), algorithm_id)
-            .annotate(distance=pgvector.django.CosineDistance("vector", seed_vector))
+            .annotate(distance=pgvector.django.CosineDistance(vector_at_length(dimensions), seed_vector))
             .values("distance")[:1]
         )
         return self.annotate(visual_distance=models.Subquery(nearest))

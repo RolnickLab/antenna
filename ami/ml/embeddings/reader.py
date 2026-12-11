@@ -7,7 +7,9 @@ query and says which index it relies on. See #1462 and docs/claude/reference/fea
 
 from __future__ import annotations
 
+import pgvector.django
 from django.db.models import Count
+from django.db.models.functions import Cast
 
 from ami.main.models import Project
 from ami.ml.models.embedding import DetectionEmbedding
@@ -41,6 +43,15 @@ def representative_embeddings(occurrence_id, algorithm_id: int):
         .filter(detection__occurrence_id=occurrence_id)
         .order_by("detection__frame_num", "detection__timestamp", "detection_id")
     )
+
+
+def vector_at_length(dimensions: int) -> Cast:
+    """The ``vector`` column cast to one algorithm's declared length, for distance expressions.
+
+    The column has no length, so a nearest-neighbour index must be a partial index per algorithm on
+    ``(vector::halfvec(N))``, and Postgres uses it only when the query repeats that cast. See #1500.
+    """
+    return Cast("vector", pgvector.django.HalfVectorField(dimensions=dimensions))
 
 
 def algorithm_with_most_vectors(project: Project) -> int | None:
