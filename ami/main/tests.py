@@ -5598,6 +5598,51 @@ class TaxaListGetOrCreateForProjectTestCase(TestCase):
         self.assertEqual(taxa_list_again.description, "Initial description")
 
 
+class ImportTaxaProjectOptionTestCase(TestCase):
+    """The import_taxa --project option links the imported list to projects."""
+
+    def setUp(self):
+        import tempfile
+
+        self.project_a = Project.objects.create(name="Project A")
+        self.project_b = Project.objects.create(name="Project B")
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False)
+        tmp.write("species,genus,family\nAus bus,Aus,Aidae\n")
+        tmp.close()
+        self.csv_path = tmp.name
+
+    def _import(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        call_command("import_taxa", self.csv_path, "--list", "Test list", *args, stdout=StringIO())
+
+    def test_links_list_to_every_project_given(self):
+        self._import("--project", str(self.project_a.pk), "--project", str(self.project_b.pk))
+        taxa_list = TaxaList.objects.get(name="Test list")
+        self.assertEqual(set(taxa_list.projects.all()), {self.project_a, self.project_b})
+        self.assertTrue(taxa_list.taxa.filter(name="Aus bus").exists())
+
+    def test_reimport_reuses_the_project_list_and_projects_keep_separate_lists(self):
+        self._import("--project", str(self.project_a.pk))
+        self._import("--project", str(self.project_a.pk))
+        self._import("--project", str(self.project_b.pk))
+        self.assertEqual(TaxaList.objects.filter(name="Test list", projects=self.project_a).count(), 1)
+        self.assertEqual(TaxaList.objects.filter(name="Test list").count(), 2)
+
+    def test_without_project_list_stays_global(self):
+        self._import()
+        self.assertEqual(TaxaList.objects.get(name="Test list").projects.count(), 0)
+
+    def test_unknown_project_fails_before_importing(self):
+        from django.core.management.base import CommandError
+
+        with self.assertRaises(CommandError):
+            self._import("--project", "999999")
+        self.assertFalse(TaxaList.objects.filter(name="Test list").exists())
+
+
 class TaxaListDedupeMigrationTestCase(TestCase):
     """Exercise the 0083_dedupe_taxalist_names data migration logic against seeded duplicates."""
 
