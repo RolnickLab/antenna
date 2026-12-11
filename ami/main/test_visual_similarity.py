@@ -284,6 +284,16 @@ class TestVisualSimilarityDisablesJit(VisualSimilarityFixture):
         self.assertLess(statements.index("SET LOCAL jit = off"), first_distance)
 
 
+class TestVisualSimilarityCastsToTheDeclaredLength(VisualSimilarityFixture):
+    def test_the_distance_repeats_the_cast_a_nearest_neighbour_index_would_be_built_on(self):
+        """An index on ``(vector::halfvec(N))`` serves only queries that repeat the cast. See #1500."""
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(f"{self.url}&ordering=visual_similarity&similar_to={self.seed.pk}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        distance_sql = next(q["sql"] for q in ctx.captured_queries if "<=>" in q["sql"])
+        self.assertIn(f"::halfvec({len(SEED)})", distance_sql)
+
+
 class TestVisualSimilarityCap(VisualSimilarityFixture):
     """Above a configurable number of occurrences the sort is refused before any distance is computed."""
 

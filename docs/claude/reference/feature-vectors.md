@@ -102,6 +102,9 @@ realistic data before calling a query cheap. `TestReadingVectors` shows the basi
 | Occurrences with a vector from given algorithms (the `algorithm` and `not_algorithm` filters, `OccurrenceQuerySet.processed_by_algorithm()`) | `build_processed_by_algorithm_q()` in `ami/main/models_future/filters.py` ORs in the vector `EXISTS` only when the algorithms have vectors | (algorithm, detection); not measured |
 
 Measured on a copy of production data in October 2026, on an earlier version of this table. Nearest-neighbour (HNSW) indexes are not created; #1500 tracks when to add them.
+Distance expressions cast the column to the algorithm's declared length with `vector_at_length()`
+(`ami/ml/embeddings/reader.py`), because such an index is built on `(vector::halfvec(N))` and serves only
+queries that repeat the cast.
 
 Avoid: computing similarity in Python over unbounded rows (use the database's distance operators,
 or read in pages); a read without an algorithm filter, which silently mixes algorithms; and `.distinct()`
