@@ -69,17 +69,10 @@ export const columns = ({
     renderCell: (item: Occurrence) => (
       <BasicTableCell>
         <DeterminationScore
-          score={item.determinationScore}
+          neutral={item.displayScoreIsNeutral}
+          score={item.displayScore}
           scoreLabel={item.determinationScoreLabel}
-          tooltip={
-            item.determinationVerified
-              ? translate(STRING.VERIFIED_BY, {
-                  name: item.determinationVerifiedBy?.name,
-                })
-              : translate(STRING.MACHINE_PREDICTION_SCORE, {
-                  score: `${item.determinationScore}`,
-                })
-          }
+          tooltip={item.displayScoreTooltip}
           verified={item.determinationVerified}
         />
       </BasicTableCell>
