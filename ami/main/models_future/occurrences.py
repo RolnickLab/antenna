@@ -78,15 +78,21 @@ def _detections_prefetch(*, ordering: tuple[str, ...], with_source_image: bool) 
     # since ami.main.models imports this module.
     from ami.main.models import Classification, Detection
 
-    qs = Detection.objects.prefetch_related(
-        Prefetch(
-            "classifications",
-            # applied_to__algorithm: post-processed classifications (class masking,
-            # rank rollup) serialize their provenance parent; pull it here so the
-            # nested applied_to render doesn't issue a query per classification.
-            queryset=Classification.objects.select_related("taxon", "algorithm", "applied_to__algorithm"),
+    qs = (
+        Detection.objects.prefetch_related(
+            Prefetch(
+                "classifications",
+                # applied_to__algorithm: post-processed classifications (class masking,
+                # rank rollup) serialize their provenance parent; pull it here so the
+                # nested applied_to render doesn't issue a query per classification.
+                queryset=Classification.objects.select_related(
+                    "taxon", "algorithm", "applied_to__algorithm"
+                ).without_large_fields("applied_to"),
+            )
         )
-    ).order_by(*ordering)
+        .without_large_fields()
+        .order_by(*ordering)
+    )
     if with_source_image:
         qs = qs.select_related("source_image")
     return Prefetch("detections", queryset=qs)
