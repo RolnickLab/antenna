@@ -9,11 +9,12 @@ import time
 from urllib.request import urlopen
 
 from django.core.management.base import BaseCommand, CommandError  # noqa
+from django.db import models
 
 # import progress bar
 from tqdm import tqdm
 
-from ...models import TaxaList, Taxon, TaxonRank
+from ...models import Project, TaxaList, Taxon, TaxonRank
 
 RANK_CHOICES = [rank for rank in TaxonRank]
 
@@ -166,9 +167,10 @@ class Command(BaseCommand):
     This is a very specific command for importing taxa from an exiting format. A more general
     import command with support for all taxon ranks & fields should be written.
 
-    @TODO: Add --project parameter(s) to scope the taxa list to specific projects.
-    This would allow multiple projects to have taxa lists with the same name.
-    Usage would be: --project project-slug --project another-project-slug
+    Pass --project <id> (repeatable) to link the taxa list to one or more projects. An existing list
+    with the same name is reused if it is already in one of those projects or is public (linked to
+    no project); a list private to another project is never reused. Otherwise a new list is created.
+    Without --project the list is public: it is looked up among lists with no project.
 
     Example taxa.json
     ```
@@ -207,11 +209,49 @@ class Command(BaseCommand):
         parser.add_argument("taxa", type=str, help="Path or URL to taxa JSON or CSV file")
         parser.add_argument("--format", type=str, help="Format of taxa file (json or csv)")
         parser.add_argument("--list", type=str, help="Name of taxa list to add taxa to")
+        parser.add_argument(
+            "--project",
+            type=int,
+            action="append",
+            dest="projects",
+            default=[],
+            help="ID of a project to link the taxa list to. Repeat to link several projects.",
+        )
         # Boolean argument to purge all taxa from the database before importing
         parser.add_argument("--purge", action="store_true", help="Purge all taxa from the database before importing.")
 
+    def get_projects(self, project_ids: list[int]) -> list[Project]:
+        """Return the projects in the order given, or raise if any ID does not exist."""
+        found = Project.objects.in_bulk(project_ids)
+        missing = [pk for pk in project_ids if pk not in found]
+        if missing:
+            raise CommandError(f"Project(s) not found: {', '.join(map(str, missing))}")
+        return [found[pk] for pk in dict.fromkeys(project_ids)]
+
+    def get_or_create_list(self, name: str, projects: list[Project]) -> tuple[TaxaList, bool]:
+        """
+        Find the list to import into, or create it.
+
+        With projects, reuse a list of this name that is already in one of them (the first project
+        wins) or, failing that, a public one. A list private to another project is never reused,
+        so an import cannot pull one project's list into another.
+        """
+        if not projects:
+            return TaxaList.objects.get_or_create_for_project(name=name, project=None)
+        same_name = TaxaList.objects.filter(name=name).order_by("created_at")
+        public = same_name.annotate(project_count=models.Count("projects")).filter(project_count=0)
+        for candidates in (*(same_name.filter(projects=p) for p in projects), public):
+            taxalist = candidates.first()
+            if taxalist:
+                return taxalist, False
+        return TaxaList.objects.create(name=name), True
+
     def handle(self, *args, **options):
         fname: str = options["taxa"]
+        projects = self.get_projects(options["projects"])
+        # --purge deletes the Taxon rows themselves, which other lists and projects may use.
+        if projects and options["purge"]:
+            raise CommandError("--purge cannot be combined with --project.")
 
         if fname and fname.startswith("http"):
             fname = fetch_url(url=fname)
@@ -236,10 +276,12 @@ class Command(BaseCommand):
         else:
             list_name = pathlib.Path(fname).stem
 
-        # Uses get_or_create_for_project with project=None to create a global list
-        taxalist, created = TaxaList.objects.get_or_create_for_project(name=list_name, project=None)
+        taxalist, created = self.get_or_create_list(list_name, projects)
         if created:
             self.stdout.write(self.style.SUCCESS('Successfully created taxa list "%s"' % taxalist))
+        if projects:
+            taxalist.projects.add(*projects)
+            self.stdout.write(f'Linked taxa list "{taxalist}" to projects: {", ".join(str(p.pk) for p in projects)}')
 
         if options["purge"]:
             self.stdout.write(self.style.WARNING("Purging all taxa from the database in 5 seconds..."))
