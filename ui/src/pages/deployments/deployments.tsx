@@ -5,7 +5,7 @@ import { NewDeploymentDialog } from 'pages/deployment-details/new-deployment-dia
 import { SyncAllDeploymentsDialog } from 'pages/deployments/sync-all-deployments-dialog'
 import { useParams } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { UserPermission } from 'utils/user/types'
 import { useSort } from 'utils/useSort'
 import { columns } from './deployment-columns'
@@ -22,7 +22,7 @@ export const Deployments = () => {
     'first-date': true,
     'last-date': true,
   })
-  const { sort, setSort } = useSort({
+  const { sort, selectedSort, setSort } = useSort({
     field: 'name',
     order: 'asc',
   })
@@ -62,12 +62,11 @@ export const Deployments = () => {
           columns={tableColumns}
           columnSettings={columnSettings}
           onColumnSettingsChange={setColumnSettings}
+          sort={selectedSort}
         />
       </PageHeader>
       <Table
-        columns={tableColumns.filter(
-          (column) => column.id === 'actions' || !!columnSettings[column.id]
-        )}
+        columns={getVisibleColumns(tableColumns, columnSettings, selectedSort)}
         error={error}
         isLoading={!id && isLoading}
         items={deployments}

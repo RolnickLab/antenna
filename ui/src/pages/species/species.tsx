@@ -27,7 +27,7 @@ import { BreadcrumbContext } from 'utils/breadcrumbContext'
 import { APP_ROUTES } from 'utils/constants'
 import { getAppRoute } from 'utils/getAppRoute'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { useCarryOverFilters, useFilters } from 'utils/useFilters'
 import { FILTERS_TO_OCCURRENCES } from 'pages/occurrences/occurrence-filters'
 import { usePagination } from 'utils/usePagination'
@@ -55,7 +55,7 @@ export const Species = () => {
     'created-at': false,
     'updated-at': false,
   })
-  const { sort, setSort } = useSort({
+  const { sort, selectedSort, setSort } = useSort({
     field: 'occurrences_count',
     order: 'desc',
   })
@@ -221,15 +221,20 @@ export const Species = () => {
               columns={columns({ projectId: projectId as string })}
               columnSettings={columnSettings}
               onColumnSettingsChange={setColumnSettings}
+              sort={selectedSort}
             />
           </PageHeader>
           {selectedView === 'table' && (
             <Table
-              columns={columns({
-                projectId: projectId as string,
-                featureFlags: project?.featureFlags,
-                carryFilters,
-              }).filter((column) => !!columnSettings[column.id])}
+              columns={getVisibleColumns(
+                columns({
+                  projectId: projectId as string,
+                  featureFlags: project?.featureFlags,
+                  carryFilters,
+                }),
+                columnSettings,
+                selectedSort
+              )}
               error={error}
               isLoading={!id && !verifyOccurrenceId && isLoading}
               items={species}
