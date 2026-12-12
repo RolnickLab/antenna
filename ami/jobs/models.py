@@ -13,7 +13,7 @@ from django.conf import settings
 from django.db import models, transaction
 from django.utils.text import slugify
 from django_pydantic_field import SchemaField
-from guardian.shortcuts import get_perms
+from guardian.core import ObjectPermissionChecker
 
 from ami.base.models import BaseModel
 from ami.base.schemas import ConfigurableStage, ConfigurableStageParam
@@ -1404,14 +1404,10 @@ class Job(BaseModel):
         project = self.get_project() if hasattr(self, "get_project") else None
         return user.has_perm(permission_codename, project)
 
-    def get_custom_user_permissions(self, user) -> list[str]:
-        project = self.get_project()
-        if not project:
-            return []
-
+    def get_custom_user_permissions(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
         custom_perms = set()
         model_name = "job"
-        perms = get_perms(user, project)
+        perms = self.get_user_project_perms(user, checker)
         job_type = self.job_type_key.lower()
         for perm in perms:
             # permissions are in the format "action_modelname"
@@ -1420,7 +1416,9 @@ class Job(BaseModel):
                 # make sure to exclude standard CRUD actions
                 if action not in ["view", "create", "update", "delete"]:
                     custom_perms.add(action)
-        logger.debug(f"Custom permissions for user {user} on project {self}, with jobtype {job_type}: {custom_perms}")
+        logger.debug(
+            "Custom permissions for user %s on job %s, with job type %s: %s", user, self, job_type, custom_perms
+        )
         return list(custom_perms)
 
     @classmethod
