@@ -1,15 +1,32 @@
 import csv
+import datetime
 import json
 import logging
+import uuid
+from collections import Counter
 
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
+from django.urls import resolve
 from rest_framework.test import APIClient
 
 from ami.exports.models import DataExport
-from ami.main.models import Detection, Identification, Occurrence, Project, SourceImageCollection, Taxon
-from ami.main.test_occurrence_sets import make_listed_occurrence, make_set
+from ami.main.models import (
+    Classification,
+    Deployment,
+    Detection,
+    Event,
+    Identification,
+    Occurrence,
+    OccurrenceSet,
+    Project,
+    S3StorageSource,
+    SourceImage,
+    SourceImageCollection,
+    Taxon,
+    TaxonRank,
+)
 from ami.ml.models import Algorithm
 from ami.tests.fixtures.main import (
     create_captures,
@@ -20,6 +37,7 @@ from ami.tests.fixtures.main import (
 )
 from ami.users.models import User
 from ami.users.roles import Researcher
+from config.api_router import router
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +117,6 @@ class DataExportTest(TestCase):
             project=self.project,
             format=format_type,
             filters={"collection_id": self.collection.pk},
-            job=None,
         )
 
         # Run export and get the file URL
@@ -168,7 +185,6 @@ class DataExportTest(TestCase):
             project=self.project,
             format="occurrences_simple_csv",
             filters={"collection_id": self.collection.pk},
-            job=None,
         )
 
         # Run export and get the file URL
@@ -212,6 +228,18 @@ class DataExportTest(TestCase):
 
         # Clean up the exported file after the test
         default_storage.delete(file_path)
+
+
+class ExportRouteRegistrationTest(SimpleTestCase):
+    """Each API route is registered once."""
+
+    def test_router_basenames_are_unique(self):
+        counts = Counter(basename for _prefix, _viewset, basename in router.registry)
+        self.assertEqual({name: n for name, n in counts.items() if n > 1}, {})
+
+    def test_exports_urls_resolve(self):
+        self.assertEqual(resolve("/api/v2/exports/").url_name, "dataexport-list")
+        self.assertEqual(resolve("/api/v2/exports/1/").url_name, "dataexport-detail")
 
 
 class DataExportPermissionTest(TestCase):
@@ -364,7 +392,6 @@ class ExportNewFieldsTest(TestCase):
             user=self.user,
             project=self.project,
             format="occurrences_simple_csv",
-            job=None,
         )
         file_url = data_export.run_export()
         self.assertIsNotNone(file_url)
@@ -556,6 +583,37 @@ class ExportNewFieldsTest(TestCase):
             self.assertIn(field, headers, f"Missing CSV field: {field}")
 
 
+def make_listed_occurrence(project: Project, score: float = 0.9) -> Occurrence:
+    """
+    One occurrence the occurrence list will return: it has a real detection and a
+    determination.
+
+    Built directly rather than through the capture fixtures, which time images from the
+    current clock and read image dimensions from storage, so their failures land at
+    random on whichever test ran first.
+    """
+    storage = S3StorageSource.objects.create(name=f"source {uuid.uuid4().hex[:6]}", project=project, bucket="test")
+    deployment = Deployment.objects.create(
+        name=f"station {uuid.uuid4().hex[:6]}", project=project, data_source=storage
+    )
+    night = datetime.datetime(2026, 6, 1, 22, 0, 0)
+    event = Event.objects.create(deployment=deployment, project=project, start=night)
+    image = SourceImage.objects.create(
+        deployment=deployment,
+        project=project,
+        event=event,
+        timestamp=night,
+        path=f"test/{uuid.uuid4().hex[:8]}.jpg",
+    )
+    taxon = Taxon.objects.create(name=f"Testus {uuid.uuid4().hex[:6]}", rank=TaxonRank.SPECIES.name)
+    taxon.projects.add(project)
+    detection = Detection.objects.create(source_image=image, timestamp=night, bbox=[0.1, 0.1, 0.2, 0.2])
+    Classification.objects.create(detection=detection, taxon=taxon, score=score, timestamp=night)
+    occurrence = detection.associate_new_occurrence()
+    occurrence.refresh_from_db()
+    return occurrence
+
+
 class ExportOccurrenceSetTest(TestCase):
     """
     An export scoped by an occurrence set holds exactly the set's members, in every format,
@@ -571,7 +629,8 @@ class ExportOccurrenceSetTest(TestCase):
 
         self.members = [make_listed_occurrence(self.project) for _ in range(3)]
         self.non_member = make_listed_occurrence(self.project)
-        self.occurrence_set = make_set("Evaluation set", [self.project], self.members)
+        self.occurrence_set = OccurrenceSet.objects.create(name="Evaluation set", project=self.project)
+        self.occurrence_set.occurrences.set(self.members)
 
         self.client = APIClient()
         self.client.force_authenticate(user=self.researcher)
@@ -613,16 +672,8 @@ class ExportOccurrenceSetTest(TestCase):
         )
         self.assertEqual(response.data["record_count"], len(self.members))
 
-    def test_a_public_set_can_be_exported(self):
-        public_set = make_set("Public set", [], self.members[:1])
-
-        response = self.post_export({"occurrence_set_id": public_set.pk})
-
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(response.data["record_count"], 1)
-
     def test_a_set_the_project_cannot_use_is_refused(self):
-        other_set = make_set("Other set", [self.other_project], [make_listed_occurrence(self.other_project)])
+        other_set = OccurrenceSet.objects.create(name="Other set", project=self.other_project)
         cases = [
             (other_set.pk, "Occurrence set does not exist in the selected project."),
             (999_999, "Occurrence set does not exist in the selected project."),

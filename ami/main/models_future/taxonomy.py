@@ -31,7 +31,8 @@ from ami.users.models import User
 from ami.utils.requests import get_apply_default_filters_flag
 
 if TYPE_CHECKING:
-    from ami.main.models import Classification, Detection, Occurrence, Project
+    from ami.main.models import Classification, Detection, Occurrence
+    from ami.main.models_future.projects import Project
 
 logger = logging.getLogger(__name__)
 
@@ -418,7 +419,8 @@ class TaxonQuerySet(BaseQuerySet):
     def visible_for_user(self, user: User | AnonymousUser):
         # We need to do a function level import here to avoid a circular import,
         # since ami.main.models imports this module.
-        from ami.main.models import Occurrence, Project
+        from ami.main.models import Occurrence
+        from ami.main.models_future.projects import Project
 
         if user.is_superuser:
             return self
@@ -487,12 +489,12 @@ class TaxonManager(models.Manager.from_queryset(TaxonQuerySet)):
 
         return updated
 
-    def update_display_names(self, queryset: models.QuerySet | None = None):
-        """Update the display names of all taxa."""
+    def update_display_names(self, queryset: models.QuerySet):
+        """Update the display names of all taxa in queryset."""
 
         taxa = []
 
-        for taxon in queryset or self.get_queryset():
+        for taxon in queryset:
             taxon.display_name = taxon.get_display_name()
             taxa.append(taxon)
 
@@ -627,7 +629,7 @@ class TaxonManager(models.Manager.from_queryset(TaxonQuerySet)):
     # def with_children(self):
     #     qs = self.get_queryset()
     #     # Add Taxon that are children of this Taxon using parents_json field (not direct_children)
-
+    #
     #     # example for single taxon:
     #     taxon = Taxon.objects.get(pk=1)
     #     taxa = Taxon.objects.filter(parents_json__contains=[{"id": taxon.id}])
