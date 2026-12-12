@@ -53,7 +53,7 @@ services:
     ports:
       - "5444:5432"
     volumes:
-      - ami_local_postgres_data:/var/lib/postgresql/data
+      - ami_local_postgres_data:/var/lib/postgresql
       - ami_local_postgres_data_backups:/backups
     env_file:
       - ./.envs/.local/.postgres
