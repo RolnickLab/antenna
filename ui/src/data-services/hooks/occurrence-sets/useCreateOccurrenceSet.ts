@@ -11,24 +11,34 @@ interface OccurrenceSetFieldValues {
   occurrenceIds: string[]
 }
 
-const convertToServerFieldValues = (fieldValues: OccurrenceSetFieldValues) => ({
-  name: fieldValues.name,
-  project_id: Number(fieldValues.projectId),
-  occurrence_ids: fieldValues.occurrenceIds.map((id) => Number(id)),
-})
-
 export const useCreateOccurrenceSet = (onSuccess?: (id: string) => void) => {
   const { user } = useUser()
   const queryClient = useQueryClient()
 
   const { mutateAsync, isLoading, isSuccess, reset, error } = useMutation({
-    mutationFn: (fieldValues: OccurrenceSetFieldValues) =>
-      axios.post<ServerOccurrenceSet>(
+    // The API creates an empty set, then adds the occurrences. If the add is
+    // refused, the new set is deleted so no empty set is left behind.
+    mutationFn: async (fieldValues: OccurrenceSetFieldValues) => {
+      const headers = getAuthHeader(user)
+      const { data } = await axios.post<ServerOccurrenceSet>(
         `${API_URL}/${API_ROUTES.OCCURRENCE_SETS}/`,
-        convertToServerFieldValues(fieldValues),
-        { headers: getAuthHeader(user) }
-      ),
-    onSuccess: ({ data }) => {
+        { name: fieldValues.name, project: Number(fieldValues.projectId) },
+        { headers }
+      )
+      const setUrl = `${API_URL}/${API_ROUTES.OCCURRENCE_SETS}/${data.id}/`
+      try {
+        await axios.post(
+          `${setUrl}add/`,
+          { occurrence_ids: fieldValues.occurrenceIds.map(Number) },
+          { headers }
+        )
+      } catch (error) {
+        await axios.delete(setUrl, { headers }).catch(() => undefined)
+        throw error
+      }
+      return data
+    },
+    onSuccess: (data) => {
       queryClient.invalidateQueries([API_ROUTES.OCCURRENCE_SETS])
       queryClient.invalidateQueries([API_ROUTES.OCCURRENCE_SET_CHOICES])
       onSuccess?.(`${data.id}`)
