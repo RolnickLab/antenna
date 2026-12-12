@@ -62,12 +62,6 @@ class OccurrenceSetTestCase(TestCase):
         fields.setdefault("project", self.project)
         return OccurrenceSet.objects.create(**fields)
 
-    def create_frozen_set(self) -> OccurrenceSet:
-        occurrence_set = self.create_set()
-        occurrence_set.occurrences.add(*self.occurrence_ids[:2])
-        occurrence_set.freeze(self.ml_data_manager)
-        return occurrence_set
-
     def member_ids(self, occurrence_set: OccurrenceSet) -> list[int]:
         return sorted(occurrence_set.occurrences.values_list("pk", flat=True))
 
@@ -87,16 +81,12 @@ class TestOccurrenceSetAPI(OccurrenceSetTestCase):
         response = self.client.post(SETS_URL, {"name": "Flagged", "project": self.project.pk}, format="json")
         self.assertEqual(response.status_code, 201, response.content)
         data = response.json()
-        self.assertEqual(
-            (data["method"], data["kwargs"], data["populated_at"], data["frozen_at"], data["copied_from"]),
-            ("manual", {}, None, None, None),
-        )
+        self.assertEqual(data["method"], "curated")
+        self.assertEqual(OccurrenceSet.objects.get(pk=data["id"]).project, self.project)
 
     def test_invalid_input_is_refused(self):
         cases = {
             "method that does not exist yet": {"method": "filters"},
-            "arguments for a manual set": {"kwargs": {"filters": {}}},
-            "arguments that are not an object": {"kwargs": "x"},
             "no project": {"project": None},
         }
         for label, change in cases.items():
@@ -107,27 +97,13 @@ class TestOccurrenceSetAPI(OccurrenceSetTestCase):
                 self.assertEqual(response.status_code, 400, response.content)
         self.assertFalse(OccurrenceSet.objects.exists())
 
-    def test_project_and_state_fields_cannot_change(self):
+    def test_project_cannot_change(self):
         occurrence_set = self.create_set()
         url = f"{SETS_URL}{occurrence_set.pk}/"
         response = self.client.patch(url, {"project": self.other_project.pk}, format="json")
         self.assertEqual(response.status_code, 400, response.content)
-        response = self.client.patch(
-            url,
-            {"frozen_at": "2026-01-01T00:00:00", "populated_at": "2026-01-01T00:00:00", "copied_from": 1},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 200, response.content)
         occurrence_set.refresh_from_db()
-        self.assertEqual(
-            (
-                occurrence_set.project,
-                occurrence_set.frozen_at,
-                occurrence_set.populated_at,
-                occurrence_set.copied_from,
-            ),
-            (self.project, None, None, None),
-        )
+        self.assertEqual(occurrence_set.project, self.project)
 
     def test_add_and_remove_occurrences(self):
         occurrence_set = self.create_set()
@@ -164,45 +140,6 @@ class TestOccurrenceSetAPI(OccurrenceSetTestCase):
                     self.assertEqual(response.status_code, 400, response.content)
         self.assertFalse(occurrence_set.occurrences.exists())
 
-    def test_frozen_set_refuses_hand_edits_and_a_second_freeze(self):
-        occurrence_set = self.create_frozen_set()
-        for action in ("add", "remove"):
-            with self.subTest(action=action):
-                response = self.client.post(
-                    f"{SETS_URL}{occurrence_set.pk}/{action}/",
-                    {"occurrence_ids": self.occurrence_ids[2:4]},
-                    format="json",
-                )
-                self.assertEqual(response.status_code, 400, response.content)
-                self.assertIn("frozen", str(response.json()))
-        self.assertEqual(self.client.post(f"{SETS_URL}{occurrence_set.pk}/freeze/").status_code, 400)
-        # A frozen set can still be renamed.
-        response = self.client.patch(f"{SETS_URL}{occurrence_set.pk}/", {"name": "Benchmark"}, format="json")
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(self.member_ids(occurrence_set), self.occurrence_ids[:2])
-
-    def test_freeze_returns_who_froze_the_set(self):
-        occurrence_set = self.create_set()
-        response = self.client.post(f"{SETS_URL}{occurrence_set.pk}/freeze/")
-        self.assertEqual(response.status_code, 200, response.content)
-        data = response.json()
-        self.assertIsNotNone(data["frozen_at"])
-        self.assertEqual(data["frozen_by"]["id"], self.ml_data_manager.pk)
-        self.assertNotIn("email", data["frozen_by"])
-        self.assertEqual(data["user_permissions"], ["copy", "delete", "update"])
-
-    def test_copy_makes_an_unfrozen_set_with_the_same_members(self):
-        original = self.create_frozen_set()
-        url = f"{SETS_URL}{original.pk}/copy/"
-        response = self.client.post(url, {"name": "Benchmark v2"}, format="json")
-        self.assertEqual(response.status_code, 201, response.content)
-        data = response.json()
-        self.assertEqual(
-            (data["name"], data["copied_from"], data["frozen_at"], data["occurrences_count"]),
-            ("Benchmark v2", original.pk, None, 2),
-        )
-        self.assertEqual(self.client.post(url, {"name": "x" * 256}, format="json").status_code, 400)
-
     def test_list_requires_a_project_and_shows_only_its_sets(self):
         own = self.create_set()
         self.create_set(project=self.other_project)
@@ -211,27 +148,24 @@ class TestOccurrenceSetAPI(OccurrenceSetTestCase):
         self.assertEqual([row["id"] for row in response.json()["results"]], [own.pk])
 
     def test_list_shows_member_counts_and_permissions(self):
-        open_set = self.create_set()
-        open_set.occurrences.add(*self.occurrence_ids[:2])
-        frozen_set = self.create_frozen_set()
+        small_set = self.create_set()
+        small_set.occurrences.add(*self.occurrence_ids[:2])
+        large_set = self.create_set()
+        large_set.occurrences.add(*self.occurrence_ids[:5])
         response = self.client.get(SETS_URL, {"project_id": self.project.pk})
         data = response.json()
         rows = {row["id"]: row for row in data["results"]}
-        self.assertEqual((rows[open_set.pk]["occurrences_count"], rows[frozen_set.pk]["occurrences_count"]), (2, 2))
-        self.assertEqual(rows[open_set.pk]["user_permissions"], ["copy", "delete", "freeze", "update"])
-        self.assertEqual(rows[frozen_set.pk]["user_permissions"], ["copy", "delete", "update"])
+        self.assertEqual((rows[small_set.pk]["occurrences_count"], rows[large_set.pk]["occurrences_count"]), (2, 5))
+        self.assertEqual(rows[small_set.pk]["user_permissions"], ["delete", "update"])
         self.assertIn("create", data["user_permissions"])
 
-    def test_choices_list_names_and_dates_for_one_project(self):
+    def test_choices_list_names_and_methods_for_one_project(self):
         occurrence_set = self.create_set(name="Favourites")
         self.assertEqual(self.client.get(f"{SETS_URL}choices/").status_code, 400)
         response = self.client.get(f"{SETS_URL}choices/", {"project_id": self.project.pk})
         self.assertEqual(response.status_code, 200, response.content)
         [row] = response.json()["results"]
-        self.assertEqual(
-            (row["id"], row["name"], row["method"], row["populated_at"], row["frozen_at"]),
-            (occurrence_set.pk, "Favourites", "manual", None, None),
-        )
+        self.assertEqual((row["id"], row["name"], row["method"]), (occurrence_set.pk, "Favourites", "curated"))
 
     def test_list_query_count_does_not_grow_with_the_number_of_sets(self):
         def count_queries(expected_rows: int):
@@ -245,22 +179,21 @@ class TestOccurrenceSetAPI(OccurrenceSetTestCase):
             self.create_set().occurrences.add(*self.occurrence_ids[:2])
         count_queries(3)
         for _ in range(3):
-            self.create_frozen_set()
+            self.create_set().occurrences.add(*self.occurrence_ids[:2])
         count_queries(6)
 
     def test_choices_query_count_does_not_grow_with_the_number_of_sets(self):
-        for _ in range(3):
+        for _ in range(4):
             self.create_set()
-        self.create_frozen_set()
         with no_query_cache(), self.assertNumQueries(10):
             response = self.client.get(f"{SETS_URL}choices/", {"project_id": self.project.pk})
         self.assertEqual(len(response.json()["results"]), 4)
 
     def test_add_query_count_does_not_grow_with_the_number_of_occurrences(self):
         occurrence_set = self.create_set()
-        # Savepoints (4: request and model transaction), the set, permissions (2), one id check,
-        # the row lock, the updated_at save, one insert, and the count.
-        with no_query_cache(), self.assertNumQueries(12):
+        # Savepoints (2), the set, permissions (2), the id checks in the view and the model (2),
+        # existing members, one insert, and the count.
+        with no_query_cache(), self.assertNumQueries(10):
             response = self.client.post(
                 f"{SETS_URL}{occurrence_set.pk}/add/", {"occurrence_ids": self.occurrence_ids}, format="json"
             )
@@ -297,7 +230,6 @@ class TestOccurrenceSetPermissions(OccurrenceSetTestCase):
     def attempt_each_action(self, user: User | None) -> dict[str, int]:
         occurrence_set = self.create_set()
         occurrence_set.occurrences.add(self.occurrence_ids[0])
-        to_freeze = self.create_set()
         if user:
             self.client.force_authenticate(user)
         ids = {"occurrence_ids": self.occurrence_ids[:2]}
@@ -309,13 +241,11 @@ class TestOccurrenceSetPermissions(OccurrenceSetTestCase):
             "update": lambda: self.client.patch(url, {"name": "Renamed"}, format="json"),
             "add": lambda: self.client.post(f"{url}add/", ids, format="json"),
             "remove": lambda: self.client.post(f"{url}remove/", ids, format="json"),
-            "copy": lambda: self.client.post(f"{url}copy/", {}, format="json"),
-            "freeze": lambda: self.client.post(f"{SETS_URL}{to_freeze.pk}/freeze/"),
             "delete": lambda: self.client.delete(url),
         }
         return {name: request().status_code for name, request in requests.items()}
 
-    writes = ("create", "update", "add", "remove", "copy", "freeze", "delete")
+    writes = ("create", "update", "add", "remove", "delete")
     curators = {
         "list": 200,
         "retrieve": 200,
@@ -323,8 +253,6 @@ class TestOccurrenceSetPermissions(OccurrenceSetTestCase):
         "update": 200,
         "add": 200,
         "remove": 200,
-        "copy": 201,
-        "freeze": 200,
         "delete": 204,
     }
     readers = {**curators, **{action: 403 for action in writes}}
