@@ -6,7 +6,7 @@ import django.db.models.deletion
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("main", "0099_classification_algorithm_result_index"),
+        ("main", "0100_remove_blogpost"),
     ]
 
     operations = [

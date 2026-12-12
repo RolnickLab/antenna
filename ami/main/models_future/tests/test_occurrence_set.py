@@ -112,7 +112,7 @@ class TestOccurrenceSetPermissions(OccurrenceSetTestCase):
         manager = User.objects.create_user(email="occsets-mldm@insectai.org")
         self.project.members.add(manager)
         MLDataManager.assign_user(manager, self.project)
-        migration = importlib.import_module("ami.main.migrations.0101_grant_occurrence_set_permissions")
+        migration = importlib.import_module("ami.main.migrations.0102_grant_occurrence_set_permissions")
         GroupObjectPermission.objects.filter(
             object_pk=str(self.project.pk), permission__codename__in=migration.PERMISSIONS
         ).delete()

@@ -71,7 +71,7 @@ def revoke_occurrence_set_permissions(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("main", "0100_occurrence_set"),
+        ("main", "0101_occurrence_set"),
         ("guardian", "0002_generic_permissions_index"),
     ]
 
