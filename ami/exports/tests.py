@@ -1,6 +1,8 @@
 import csv
+import datetime
 import json
 import logging
+import uuid
 from collections import Counter
 
 from django.core.files.base import ContentFile
@@ -10,7 +12,21 @@ from django.urls import resolve
 from rest_framework.test import APIClient
 
 from ami.exports.models import DataExport
-from ami.main.models import Detection, Identification, Occurrence, SourceImageCollection, Taxon
+from ami.main.models import (
+    Classification,
+    Deployment,
+    Detection,
+    Event,
+    Identification,
+    Occurrence,
+    OccurrenceSet,
+    Project,
+    S3StorageSource,
+    SourceImage,
+    SourceImageCollection,
+    Taxon,
+    TaxonRank,
+)
 from ami.ml.models import Algorithm
 from ami.tests.fixtures.main import (
     create_captures,
@@ -19,6 +35,8 @@ from ami.tests.fixtures.main import (
     group_images_into_events,
     setup_test_project,
 )
+from ami.users.models import User
+from ami.users.roles import Researcher
 from config.api_router import router
 
 logger = logging.getLogger(__name__)
@@ -563,3 +581,108 @@ class ExportNewFieldsTest(TestCase):
         ]
         for field in expected_fields:
             self.assertIn(field, headers, f"Missing CSV field: {field}")
+
+
+def make_listed_occurrence(project: Project, score: float = 0.9) -> Occurrence:
+    """
+    One occurrence the occurrence list will return: it has a real detection and a
+    determination.
+
+    Built directly rather than through the capture fixtures, which time images from the
+    current clock and read image dimensions from storage, so their failures land at
+    random on whichever test ran first.
+    """
+    storage = S3StorageSource.objects.create(name=f"source {uuid.uuid4().hex[:6]}", project=project, bucket="test")
+    deployment = Deployment.objects.create(
+        name=f"station {uuid.uuid4().hex[:6]}", project=project, data_source=storage
+    )
+    night = datetime.datetime(2026, 6, 1, 22, 0, 0)
+    event = Event.objects.create(deployment=deployment, project=project, start=night)
+    image = SourceImage.objects.create(
+        deployment=deployment,
+        project=project,
+        event=event,
+        timestamp=night,
+        path=f"test/{uuid.uuid4().hex[:8]}.jpg",
+    )
+    taxon = Taxon.objects.create(name=f"Testus {uuid.uuid4().hex[:6]}", rank=TaxonRank.SPECIES.name)
+    taxon.projects.add(project)
+    detection = Detection.objects.create(source_image=image, timestamp=night, bbox=[0.1, 0.1, 0.2, 0.2])
+    Classification.objects.create(detection=detection, taxon=taxon, score=score, timestamp=night)
+    occurrence = detection.associate_new_occurrence()
+    occurrence.refresh_from_db()
+    return occurrence
+
+
+class ExportOccurrenceSetTest(TestCase):
+    """
+    An export scoped by an occurrence set holds exactly the set's members, in every format,
+    and only a set the export's project can use may be chosen. See #763.
+    """
+
+    def setUp(self):
+        self.owner = User.objects.create_user(email="owner@example.com")
+        self.researcher = User.objects.create_user(email="researcher@example.com")
+        self.project = Project.objects.create(name="Export project", owner=self.owner, create_defaults=False)
+        self.other_project = Project.objects.create(name="Other project", owner=self.owner, create_defaults=False)
+        Researcher.assign_user(self.researcher, self.project)
+
+        self.members = [make_listed_occurrence(self.project) for _ in range(3)]
+        self.non_member = make_listed_occurrence(self.project)
+        self.occurrence_set = OccurrenceSet.objects.create(name="Evaluation set", project=self.project)
+        self.occurrence_set.occurrences.set(self.members)
+
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.researcher)
+
+    def exported_ids(self, format_type: str, filters: dict) -> list[int]:
+        data_export = DataExport.objects.create(
+            user=self.researcher, project=self.project, format=format_type, filters=filters
+        )
+        file_path = data_export.run_export().replace("/media/", "")
+        with default_storage.open(file_path, "r") as f:
+            if format_type == "occurrences_simple_csv":
+                ids = [int(row["id"]) for row in csv.DictReader(f)]
+            else:
+                ids = [row["id"] for row in json.load(f)]
+        default_storage.delete(file_path)
+        return ids
+
+    def post_export(self, filters: dict):
+        return self.client.post(
+            "/api/v2/exports/",
+            {"project": self.project.pk, "format": "occurrences_simple_csv", "filters": filters},
+            format="json",
+        )
+
+    def test_the_export_holds_exactly_the_sets_members(self):
+        expected = sorted(occurrence.pk for occurrence in self.members)
+        for format_type in ("occurrences_simple_csv", "occurrences_api_json"):
+            with self.subTest(format=format_type):
+                ids = self.exported_ids(format_type, {"occurrence_set_id": self.occurrence_set.pk})
+                self.assertEqual(sorted(ids), expected)
+
+    def test_the_export_names_the_set_it_was_scoped_by(self):
+        response = self.post_export({"occurrence_set_id": self.occurrence_set.pk})
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(
+            response.data["filters_display"],
+            {"occurrence_set": {"id": self.occurrence_set.pk, "name": "Evaluation set"}},
+        )
+        self.assertEqual(response.data["record_count"], len(self.members))
+
+    def test_a_set_the_project_cannot_use_is_refused(self):
+        other_set = OccurrenceSet.objects.create(name="Other set", project=self.other_project)
+        cases = [
+            (other_set.pk, "Occurrence set does not exist in the selected project."),
+            (999_999, "Occurrence set does not exist in the selected project."),
+            ("abc", "Occurrence set id must be a positive integer."),
+        ]
+        for value, message in cases:
+            with self.subTest(occurrence_set_id=value):
+                response = self.post_export({"occurrence_set_id": value})
+                self.assertEqual(response.status_code, 400, response.data)
+                # A non-field error is what the export form shows; it has no `filters` field.
+                self.assertEqual(response.data, {"non_field_errors": [message]})
+                self.assertFalse(DataExport.objects.exists())
