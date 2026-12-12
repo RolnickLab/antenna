@@ -10,6 +10,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 COMPOSE=(docker compose "$@")
+# Quote each argument, so a printed command can be copied and run as it is.
+quote() { printf '%q ' "$@"; }
 
 # Read the data volume, user and database of the postgres service from the compose config.
 read -r VOLUME DB_USER DB_NAME < <("${COMPOSE[@]}" config --format json | python3 -c '
@@ -65,13 +67,13 @@ docker rm "$OLD_SERVER" > /dev/null
 trap - EXIT
 docker volume rm "$VOLUME"
 trap 'echo "The upgrade did not finish. Your data is in $DUMP. To restore it, run:"
-      echo "  ${COMPOSE[*]} up -d --build postgres"
-      echo "  ${COMPOSE[*]} exec -T postgres pg_restore -U $DB_USER -d $DB_NAME --clean --if-exists < $DUMP"' EXIT
+      echo "  $(quote "${COMPOSE[@]}" up -d --build postgres)"
+      echo "  $(quote "${COMPOSE[@]}" exec -T postgres pg_restore -U "$DB_USER" -d "$DB_NAME" --clean --if-exists)< $(quote "$DUMP")"' EXIT
 "${COMPOSE[@]}" up -d --build postgres
 # Wait on TCP: the server that runs during first-time setup listens on the socket only.
 until "${COMPOSE[@]}" exec -T postgres pg_isready -q -h 127.0.0.1 -U "$DB_USER"; do sleep 1; done
 "${COMPOSE[@]}" exec -T postgres pg_restore -U "$DB_USER" -d "$DB_NAME" --exit-on-error < "$DUMP"
 trap - EXIT
 
-echo "Done. Start the stack with: ${COMPOSE[*]} up -d"
+echo "Done. Start the stack with: $(quote "${COMPOSE[@]}" up -d)"
 echo "Delete $DUMP when you no longer need it."
