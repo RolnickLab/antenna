@@ -37,6 +37,7 @@ from ami.main import charts
 from ami.main.models_future.enums import DEFAULT_RANKS, TaxonRank  # noqa: F401
 from ami.main.models_future.filters import build_occurrence_default_filters_q
 from ami.main.models_future.identifications import Identification  # noqa: F401
+from ami.main.models_future.occurrence_set import OccurrenceSet, OccurrenceSetMember  # noqa: F401
 from ami.main.models_future.occurrences import (  # noqa: F401
     BEST_IDENTIFICATION_ORDER,
     BEST_MACHINE_PREDICTION_ORDER,
