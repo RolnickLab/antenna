@@ -36,8 +36,9 @@ if [ -z "$OLD" ]; then
 fi
 NEW=$(sed -n 's/^FROM postgres:\([0-9]*\).*/\1/p' compose/local/postgres/Dockerfile)
 
-mkdir -p data/db/snapshots
-DUMP="data/db/snapshots/postgres-$OLD-to-$NEW-$(date +%Y%m%d-%H%M%S).dump"
+# Not in data/db/snapshots: the backup and restore commands expect gzipped SQL there.
+mkdir -p data/db/upgrades
+DUMP="data/db/upgrades/postgres-$OLD-to-$NEW-$(date +%Y%m%d-%H%M%S).dump"
 echo "Upgrading volume $VOLUME from Postgres $OLD to $NEW."
 
 "${COMPOSE[@]}" down
@@ -63,10 +64,14 @@ echo "Replacing volume $VOLUME and restoring into Postgres $NEW ..."
 docker rm "$OLD_SERVER" > /dev/null
 trap - EXIT
 docker volume rm "$VOLUME"
+trap 'echo "The upgrade did not finish. Your data is in $DUMP. To restore it, run:"
+      echo "  ${COMPOSE[*]} up -d --build postgres"
+      echo "  ${COMPOSE[*]} exec -T postgres pg_restore -U $DB_USER -d $DB_NAME --clean --if-exists < $DUMP"' EXIT
 "${COMPOSE[@]}" up -d --build postgres
 # Wait on TCP: the server that runs during first-time setup listens on the socket only.
 until "${COMPOSE[@]}" exec -T postgres pg_isready -q -h 127.0.0.1 -U "$DB_USER"; do sleep 1; done
 "${COMPOSE[@]}" exec -T postgres pg_restore -U "$DB_USER" -d "$DB_NAME" --exit-on-error < "$DUMP"
+trap - EXIT
 
 echo "Done. Start the stack with: ${COMPOSE[*]} up -d"
 echo "Delete $DUMP when you no longer need it."

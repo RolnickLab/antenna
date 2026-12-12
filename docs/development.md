@@ -179,7 +179,7 @@ docker compose exec postgres backup
 docker compose exec postgres backups
 ```
 
-Then run the upgrade script. It dumps the database with the old version, replaces only the database volume, and restores the dump into the new version. It leaves the dump file in `data/db/snapshots/`.
+Then run the upgrade script. It dumps the database with the old version, replaces only the database volume, and restores the dump into the new version. It leaves the dump file in `data/db/upgrades/`. If a step fails after the old volume is removed, the script prints the commands to restore that dump.
 
 ```
 compose/local/postgres/upgrade_postgres.sh
