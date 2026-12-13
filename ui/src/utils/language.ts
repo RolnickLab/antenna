@@ -412,6 +412,8 @@ export enum STRING {
   NO,
   YES,
   YOU,
+  DETECTION_NO_CLASSIFICATION,
+  DETECTIONS_FIRST_PAGE,
 }
 
 const ENGLISH_STRINGS: { [key in STRING]: string } = {
@@ -881,6 +883,9 @@ const ENGLISH_STRINGS: { [key in STRING]: string } = {
   [STRING.NO]: 'No',
   [STRING.YES]: 'Yes',
   [STRING.YOU]: 'You',
+  [STRING.DETECTION_NO_CLASSIFICATION]: 'No classification',
+  [STRING.DETECTIONS_FIRST_PAGE]:
+    'Showing the first {{count}} of {{total}} detections',
 }
 
 // When we have more translations available, this function could return a value based on current language settings.

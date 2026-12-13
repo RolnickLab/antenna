@@ -2,9 +2,17 @@ import {
   BlueprintCollection,
   BlueprintItem,
 } from 'components/blueprint-collection/blueprint-collection'
+import { ErrorState } from 'components/error-state/error-state'
 import { TaxonDetails } from 'components/taxon-details/taxon-details'
+import {
+  DETECTIONS_PER_PAGE,
+  useOccurrenceDetections,
+} from 'data-services/hooks/occurrences/useOccurrenceDetections'
 import { useOccurrenceHistory } from 'data-services/hooks/occurrences/useOccurrenceHistory'
-import { OccurrenceDetails as Occurrence } from 'data-services/models/occurrence-details'
+import {
+  convertDetectionInfo,
+  OccurrenceDetails as Occurrence,
+} from 'data-services/models/occurrence-details'
 import { SearchIcon } from 'lucide-react'
 import {
   BasicTooltip,
@@ -63,11 +71,21 @@ export const OccurrenceDetails = ({
   })
   const canUpdate = occurrence.userPermissions.includes(UserPermission.Update)
 
+  // The first page of the occurrence's detections; the film strip will page through the rest.
+  const {
+    detections,
+    total: detectionsTotal,
+    error: detectionsError,
+  } = useOccurrenceDetections({
+    occurrenceId: occurrence.id,
+    projectId,
+  })
+
   const blueprintItems = useMemo(
     () =>
-      occurrence.detections.length
-        ? occurrence.detections
-            .map((id) => occurrence.getDetectionInfo(id))
+      detections?.length
+        ? detections
+            .map(convertDetectionInfo)
             .filter(
               (item): item is BlueprintItem & { captureId: string } => !!item
             )
@@ -91,7 +109,7 @@ export const OccurrenceDetails = ({
                     }),
             }))
         : [],
-    [occurrence]
+    [detections, occurrence, pathname, projectId]
   )
 
   const fields = [
@@ -286,6 +304,17 @@ export const OccurrenceDetails = ({
         <div className={styles.blueprintWrapper}>
           <div className={styles.blueprintContainer}>
             <BlueprintCollection showLicenseInfo={blueprintItems.length > 0}>
+              {detectionsTotal > DETECTIONS_PER_PAGE ? (
+                <span className="body-small text-muted-foreground pb-2">
+                  {translate(STRING.DETECTIONS_FIRST_PAGE, {
+                    count: DETECTIONS_PER_PAGE,
+                    total: detectionsTotal,
+                  })}
+                </span>
+              ) : null}
+              {detectionsError ? (
+                <ErrorState compact error={detectionsError} />
+              ) : null}
               {blueprintItems.map((item) => (
                 <BlueprintItem key={item.id} item={item} />
               ))}

@@ -196,6 +196,108 @@ def detection_image_urls_from_prefetch(occurrence: Occurrence, limit: int | None
     return [get_media_url(det.path) for det in detections]
 
 
+# The occurrence detail leaves its detections out, so a long track opens fast. These helpers
+# answer what the detail still shows, and serve the detections separately, one page at a time
+# or as a lean track. They follow the rules of the prefetch helpers above.
+
+# The order of an occurrence's detections wherever they are paged or drawn as a path: the capture's
+# time, then id. A detection keeps its own copy of the time, filled only when empty, so the capture is
+# the source. Postgres sorts a missing time last.
+DETECTION_TRACK_ORDER = ("source_image__timestamp", "pk")
+
+
+def prefetch_frame_classifications() -> Prefetch:
+    """A detection's classifications as nested responses show them, without the per-class arrays.
+
+    applied_to__algorithm: post-processed classifications (class masking, rank rollup) serialize
+    their provenance parent; pull it here so the nested applied_to render doesn't issue a query
+    per classification.
+    """
+    from ami.main.models import Classification
+
+    return Prefetch(
+        "classifications",
+        queryset=Classification.objects.select_related(
+            "taxon", "algorithm", "applied_to__algorithm"
+        ).without_large_fields("applied_to"),
+    )
+
+
+def best_prediction(occurrence_id: int) -> Classification | None:
+    """The occurrence's best machine prediction, in one query, by the rule of ``best_prediction_from_prefetch``.
+
+    Each algorithm's top-scoring classifications are the candidates, and BEST_MACHINE_PREDICTION_ORDER picks
+    among them. Classifications without a score are skipped. See #1592 for making the best-label rule one.
+    """
+    from ami.main.models import Classification
+
+    candidates = (
+        Classification.objects.filter(detection__occurrence_id=occurrence_id, score__isnull=False)
+        .annotate(top_of_algorithm=models.Window(models.Max("score"), partition_by=[models.F("algorithm_id")]))
+        .filter(score=models.F("top_of_algorithm"))
+        .select_related("taxon", "algorithm", "applied_to__algorithm")
+    )
+    return candidates.without_large_fields("applied_to").order_by(*BEST_MACHINE_PREDICTION_ORDER).first()
+
+
+def detection_image_urls(occurrence_id: int, limit: int | None) -> list[str]:
+    """Crop URLs of the occurrence's newest detections that have one, as the detail prefetch orders them."""
+    from ami.main.models import Detection, get_media_url
+
+    paths = (
+        Detection.objects.valid()
+        .filter(occurrence_id=occurrence_id)
+        .exclude(path=None)
+        .exclude(path="")
+        .order_by("-timestamp", "-pk")
+        .values_list("path", flat=True)
+    )
+    return [get_media_url(path) for path in paths[:limit]]
+
+
+def occurrence_track(occurrence_id: int) -> list[dict]:
+    """Every detection of the occurrence in track order, with only what a path or a page index needs.
+
+    One query and no nested objects, so an occurrence with a thousand detections still answers fast.
+    Each item has ``id``, ``timestamp``, ``bbox``, ``url`` and ``capture`` (``id``, ``width``, ``height``).
+    """
+    from ami.main.models import Detection, get_media_url
+
+    rows = (
+        Detection.objects.valid()
+        .filter(occurrence_id=occurrence_id)
+        .order_by(*DETECTION_TRACK_ORDER)
+        .values(
+            "id",
+            "bbox",
+            "path",
+            "source_image_id",
+            "source_image__timestamp",
+            "source_image__width",
+            "source_image__height",
+        )
+    )
+    return [
+        {
+            "id": row["id"],
+            # The capture's time, which orders the track.
+            "timestamp": row["source_image__timestamp"],
+            "bbox": row["bbox"],
+            "url": get_media_url(row["path"]) if row["path"] else None,
+            "capture": (
+                {
+                    "id": row["source_image_id"],
+                    "width": row["source_image__width"],
+                    "height": row["source_image__height"],
+                }
+                if row["source_image_id"]
+                else None
+            ),
+        }
+        for row in rows
+    ]
+
+
 def model_agreement_for_project(
     queryset: QuerySet[Occurrence],
     coarsest_rank: TaxonRank | None = None,

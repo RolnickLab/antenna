@@ -2329,6 +2329,8 @@ class Classification(BaseModel):
         null=True,
         help_text="The probabilities the model, calibrated by the model maker, likely the softmax output",
     )
+    # One value per class for every classification. Long tracks hold thousands of these.
+    large_fields = ("logits", "scores")
     category_map = models.ForeignKey("ml.AlgorithmCategoryMap", on_delete=models.PROTECT, null=True)
 
     algorithm = models.ForeignKey(
@@ -2575,6 +2577,7 @@ class Detection(BaseModel):
     )
 
     similarity_vector = models.JSONField(null=True, blank=True)
+    large_fields = ("similarity_vector",)
 
     # For type hints
     classifications: models.QuerySet["Classification"]
