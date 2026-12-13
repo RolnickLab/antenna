@@ -46,7 +46,9 @@ export const Occurrences = () => {
       date: true,
       deployment: true,
       duration: false,
-      detections: true,
+      movement: false,
+      ['label-agreement']: false,
+      detections: false,
       score: true,
       ['updated-at']: true,
     }

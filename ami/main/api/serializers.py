@@ -9,6 +9,7 @@ from rest_framework.fields import SkipField
 from rest_framework.request import Request
 
 from ami.base.fields import DateStringField
+from ami.base.models import project_perms
 from ami.base.permissions import add_m2m_object_permissions
 from ami.base.serializers import (
     DefaultSerializer,
@@ -1554,9 +1555,6 @@ class OccurrenceIdentificationSerializer(DefaultSerializer):
 
 
 class OccurrenceListSerializer(DefaultSerializer):
-    # List cards render one cover image; detail subclass raises this to 100.
-    detection_images_limit: int | None = 1
-
     determination = CaptureTaxonSerializer(read_only=True)
     deployment = DeploymentNestedSerializer(read_only=True)
     event = EventNestedSerializer(read_only=True)
@@ -1565,13 +1563,17 @@ class OccurrenceListSerializer(DefaultSerializer):
     determination_details = serializers.SerializerMethodField()
     best_machine_prediction = serializers.SerializerMethodField()
     identifications = OccurrenceIdentificationSerializer(many=True, read_only=True)
+    # Only present on a list: computed live from the current detections; see LIVE_PATH_LENGTH_SQL in views.
+    path_length = serializers.FloatField(read_only=True, default=None)
+    # Only present on a list: computed live from the current labels; see LIVE_LABEL_AGREEMENT_SQL in views.
+    label_agreement = serializers.FloatField(read_only=True, default=None)
 
     def get_permissions(self, instance, instance_data):
         request: Request = self.context["request"]
         user = request.user
         project = instance.get_project()
         permissions = set()
-        if Project.Permissions.CREATE_IDENTIFICATION in get_perms(user, project):
+        if Project.Permissions.CREATE_IDENTIFICATION in project_perms(user, project):
             # check if the user has identification permissions on this project,
             # then add  update permission to response
             permissions.add("update")
@@ -1597,6 +1599,8 @@ class OccurrenceListSerializer(DefaultSerializer):
             "first_appearance_time",
             "duration",
             "duration_label",
+            "path_length",
+            "label_agreement",
             "determination",
             "detections_count",
             "detection_images",
@@ -1608,13 +1612,24 @@ class OccurrenceListSerializer(DefaultSerializer):
             "updated_at",
         ]
 
-    def get_detection_images(self, obj: Occurrence) -> list[str]:
-        from ami.main.models_future.occurrences import detection_image_urls_from_prefetch
+    # The list reads the previews the viewset attached to the page; the detail view overrides
+    # these two to read its full detections prefetch.
+    def detection_image_urls(self, obj: Occurrence) -> list[str]:
+        from ami.main.models_future.occurrences import list_previews
 
-        return detection_image_urls_from_prefetch(obj, limit=self.detection_images_limit)
+        path = list_previews(obj).cover_image_path
+        return [get_media_url(path)] if path else []
+
+    def best_prediction(self, obj: Occurrence) -> Classification | None:
+        from ami.main.models_future.occurrences import list_previews
+
+        return list_previews(obj).best_prediction
+
+    def get_detection_images(self, obj: Occurrence) -> list[str]:
+        return self.detection_image_urls(obj)
 
     def get_determination_details(self, obj: Occurrence):
-        from ami.main.models_future.occurrences import best_identification_from_prefetch, best_prediction_from_prefetch
+        from ami.main.models_future.occurrences import best_identification_from_prefetch
 
         context = self.context
         # Add this occurrence to the context so that the nested serializers can access it
@@ -1632,7 +1647,7 @@ class OccurrenceListSerializer(DefaultSerializer):
         if identification:
             prediction = None
         else:
-            best_pred = best_prediction_from_prefetch(obj)
+            best_pred = self.best_prediction(obj)
             prediction = ClassificationNestedSerializer(best_pred, context=context).data if best_pred else None
 
         return dict(
@@ -1648,12 +1663,10 @@ class OccurrenceListSerializer(DefaultSerializer):
         Populated regardless of human verification status, so clients can always show
         the ML result alongside a human-set determination.
         """
-        from ami.main.models_future.occurrences import best_prediction_from_prefetch
-
         context = self.context
         context["occurrence"] = obj
 
-        prediction = best_prediction_from_prefetch(obj)
+        prediction = self.best_prediction(obj)
         if not prediction:
             return None
 
@@ -1672,7 +1685,7 @@ class OccurrenceListSerializer(DefaultSerializer):
 
 
 class OccurrenceSerializer(OccurrenceListSerializer):
-    detection_images_limit: int | None = 100
+    detection_images_limit = 100
 
     determination = CaptureTaxonSerializer(read_only=True)
     detections = DetectionNestedSerializer(many=True, read_only=True)
@@ -1692,6 +1705,16 @@ class OccurrenceSerializer(OccurrenceListSerializer):
         read_only_fields = [
             "determination_score",
         ]
+
+    def detection_image_urls(self, obj: Occurrence) -> list[str]:
+        from ami.main.models_future.occurrences import detection_image_urls_from_prefetch
+
+        return detection_image_urls_from_prefetch(obj, limit=self.detection_images_limit)
+
+    def best_prediction(self, obj: Occurrence) -> Classification | None:
+        from ami.main.models_future.occurrences import best_prediction_from_prefetch
+
+        return best_prediction_from_prefetch(obj)
 
 
 class EventCaptureNestedSerializer(SourceImageThumbnailSerializer):
