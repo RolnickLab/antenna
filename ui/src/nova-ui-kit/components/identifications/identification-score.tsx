@@ -7,6 +7,8 @@ interface IdentificationScoreProps {
   confidenceScore: number
   confidenceScoreThresholds?: { warning: number; alert: number }
   confirmed?: boolean
+  // Grey ring, for a score that does not rate the shown taxon.
+  neutral?: boolean
   size?: 'default' | 'lg'
 }
 
@@ -17,9 +19,13 @@ export const IdentificationScore = ({
     alert: 0.6,
   },
   confirmed,
+  neutral,
   size = 'default',
 }: IdentificationScoreProps) => {
   const color = (() => {
+    if (neutral) {
+      return CONSTANTS.COLORS.neutral[400]
+    }
     if (confidenceScore >= confidenceScoreThresholds.warning) {
       return CONSTANTS.COLORS.success[500]
     }

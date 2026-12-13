@@ -4139,6 +4139,128 @@ class TestOccurrenceListQueryCount(APITestCase):
         )
 
 
+class TestOccurrenceListVerifiedMachineScore(APITestCase):
+    """The occurrence list reports the model's own score for verified occurrences.
+
+    A verification sets `determination_score` to 1.0, which no model produced, so the UI
+    shows `best_machine_prediction.score` for verified rows instead. These tests pin that
+    the field keeps the model's low score after verification and costs no extra queries.
+    """
+
+    MACHINE_SCORE = 0.31
+
+    def setUp(self):
+        from ami.ml.models import Algorithm
+
+        self.project, self.deployment = setup_test_project()
+        create_taxa(self.project)
+        create_captures(deployment=self.deployment, num_nights=1, images_per_night=10)
+        self.project.default_filters_score_threshold = 0.0
+        self.project.save()
+
+        create_occurrences(deployment=self.deployment, num=6, determination_score=self.MACHINE_SCORE)
+        self.algorithm = Algorithm.objects.create(name="Test species classifier", key="test-species-classifier")
+        Classification.objects.filter(detection__occurrence__project=self.project).update(algorithm=self.algorithm)
+        self.occurrences = list(Occurrence.objects.filter(project=self.project).order_by("pk"))
+
+        self.user = User.objects.create_user(email="verified-score@insectai.org", is_staff=False, is_superuser=False)
+        self.client.force_authenticate(user=self.user)
+
+    def _verify(self, occurrence: Occurrence) -> None:
+        # A taxon with a parent, so a missing prefetch of the parent shows up as a query per row.
+        other_taxon = (
+            Taxon.objects.filter(projects=self.project, parent__isnull=False)
+            .exclude(pk=occurrence.determination_id)
+            .first()
+        )
+        Identification.objects.create(user=self.user, occurrence=occurrence, taxon=other_taxon)
+
+    def _list(self, limit: int = 25) -> tuple[dict[int, dict], int]:
+        """List the project's occurrences with cachalot off; return rows by id and the number of taxon queries."""
+        from cachalot.api import cachalot_disabled
+
+        disabled = cachalot_disabled()
+        disabled.__enter__()
+        try:
+            with CaptureQueriesContext(connection) as ctx:
+                res = self.client.get(f"/api/v2/occurrences/?project_id={self.project.pk}&limit={limit}")
+        finally:
+            # cachalot_disabled() does not restore itself when the block raises.
+            disabled.__exit__(None, None, None)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        taxon_queries = [q for q in ctx.captured_queries if q["sql"].startswith('SELECT "main_taxon"')]
+        return {row["id"]: row for row in res.data["results"]}, len(taxon_queries)
+
+    def test_verified_row_reports_machine_score_not_verification_score(self):
+        verified = self.occurrences[0]
+        self._verify(verified)
+
+        rows, _ = self._list()
+        row = rows[verified.pk]
+        self.assertEqual(row["determination_score"], 1.0)
+        self.assertIsNotNone(row["determination_details"]["identification"])
+        prediction = row["best_machine_prediction"]
+        self.assertAlmostEqual(prediction["score"], self.MACHINE_SCORE)
+        self.assertEqual(prediction["algorithm"]["name"], self.algorithm.name)
+        # The machine prediction keeps the model's taxon, which differs from the verified one.
+        self.assertNotEqual(prediction["taxon"]["id"], row["determination"]["id"])
+
+        unverified_row = rows[self.occurrences[1].pk]
+        self.assertAlmostEqual(unverified_row["determination_score"], self.MACHINE_SCORE)
+        self.assertAlmostEqual(unverified_row["best_machine_prediction"]["score"], self.MACHINE_SCORE)
+
+    def _add_classification(self, occurrence: Occurrence, score: float, terminal: bool, algorithm=None):
+        """Add a classification of another taxon to the occurrence's first detection."""
+        from ami.ml.models import Algorithm
+
+        algorithm = algorithm or Algorithm.objects.create(name="Second classifier", key="second-classifier")
+        taxon = Taxon.objects.filter(projects=self.project).exclude(pk=occurrence.determination_id).first()
+        detection = occurrence.detections.first()
+        assert detection is not None
+        return Classification.objects.create(
+            detection=detection,
+            taxon=taxon,
+            score=score,
+            terminal=terminal,
+            algorithm=algorithm,
+            timestamp=datetime.datetime.now(),
+        )
+
+    def test_verified_row_reports_the_best_score_across_algorithms(self):
+        """With two classifiers, the verified row reports the higher-scoring one."""
+        verified = self.occurrences[0]
+        other = self._add_classification(verified, score=0.62, terminal=True)
+        self._verify(verified)
+
+        rows, _ = self._list()
+        prediction = rows[verified.pk]["best_machine_prediction"]
+        self.assertAlmostEqual(prediction["score"], 0.62)
+        self.assertEqual(prediction["algorithm"]["name"], other.algorithm.name)
+
+    def test_verified_row_prefers_a_terminal_prediction(self):
+        """A non-terminal classification (an intermediate model, or one demoted by class
+        masking) does not replace the terminal one, even with a higher score."""
+        verified = self.occurrences[0]
+        self._add_classification(verified, score=0.95, terminal=False)
+        self._verify(verified)
+
+        rows, _ = self._list()
+        prediction = rows[verified.pk]["best_machine_prediction"]
+        self.assertAlmostEqual(prediction["score"], self.MACHINE_SCORE)
+        self.assertEqual(prediction["algorithm"]["name"], self.algorithm.name)
+
+    def test_taxon_queries_do_not_grow_with_page_size(self):
+        """Every taxon in a row (determination, identification, machine prediction, and their
+        parents) comes from a join or prefetch, not a query per row. Per-row permission queries
+        are a separate, known cost and are not counted here."""
+        for occurrence in self.occurrences[::2]:
+            self._verify(occurrence)
+        self._list(limit=2)  # Warm per-process caches so both counts are steady-state.
+        _, small_page = self._list(limit=2)
+        _, full_page = self._list(limit=6)
+        self.assertEqual(full_page, small_page)
+
+
 class TestOccurrenceDetailQueryCount(APITestCase):
     """Guard against N+1 regressions on the detail endpoint.
 
