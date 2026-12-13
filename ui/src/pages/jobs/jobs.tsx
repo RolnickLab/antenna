@@ -20,7 +20,7 @@ import { BreadcrumbContext } from 'utils/breadcrumbContext'
 import { APP_ROUTES, DOCS_LINKS } from 'utils/constants'
 import { getAppRoute } from 'utils/getAppRoute'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { useFilters } from 'utils/useFilters'
 import { usePagination } from 'utils/usePagination'
 import { useSort } from 'utils/useSort'
@@ -31,7 +31,10 @@ export const Jobs = () => {
   const { projectId, id } = useParams()
   const { pagination, setPage } = usePagination()
   const { filters } = useFilters()
-  const { sort, setSort } = useSort({ field: 'created_at', order: 'desc' })
+  const { sort, selectedSort, setSort } = useSort({
+    field: 'created_at',
+    order: 'desc',
+  })
   const { columnSettings, setColumnSettings } = useColumnSettings('jobs', {
     name: true,
     status: true,
@@ -76,11 +79,14 @@ export const Jobs = () => {
             columns={tableColumns}
             columnSettings={columnSettings}
             onColumnSettingsChange={setColumnSettings}
+            sort={selectedSort}
           />
         </PageHeader>
         <Table
-          columns={tableColumns.filter(
-            (column) => column.id === 'actions' || !!columnSettings[column.id]
+          columns={getVisibleColumns(
+            tableColumns,
+            columnSettings,
+            selectedSort
           )}
           error={error}
           items={jobs}

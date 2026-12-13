@@ -1,17 +1,11 @@
 import { useAlgorithms } from 'data-services/hooks/algorithm/useAlgorithms'
-import {
-  ColumnSettings,
-  PageHeader,
-  PaginationBar,
-  Table,
-  TableSortSettings,
-} from 'nova-ui-kit'
+import { ColumnSettings, PageHeader, PaginationBar, Table } from 'nova-ui-kit'
 import { AlgorithmDetailsDialog } from 'pages/algorithm-details/algorithm-details-dialog'
-import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { usePagination } from 'utils/usePagination'
+import { useSort } from 'utils/useSort'
 import { columns } from './algorithms-columns'
 
 export const Algorithms = () => {
@@ -26,7 +20,7 @@ export const Algorithms = () => {
       'category-count': true,
     }
   )
-  const [sort, setSort] = useState<TableSortSettings | undefined>({
+  const { sort, selectedSort, setSort } = useSort({
     field: 'id',
     order: 'asc',
   })
@@ -53,10 +47,11 @@ export const Algorithms = () => {
           columns={tableColumns}
           columnSettings={columnSettings}
           onColumnSettingsChange={setColumnSettings}
+          sort={selectedSort}
         />
       </PageHeader>
       <Table
-        columns={tableColumns.filter((column) => !!columnSettings[column.id])}
+        columns={getVisibleColumns(tableColumns, columnSettings, selectedSort)}
         error={error}
         isLoading={isLoading}
         items={algorithms}

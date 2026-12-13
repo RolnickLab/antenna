@@ -1,24 +1,19 @@
 import { API_ROUTES } from 'data-services/constants'
 import { useCaptureSets } from 'data-services/hooks/capture-sets/useCaptureSets'
-import {
-  ColumnSettings,
-  PageHeader,
-  PaginationBar,
-  Table,
-  TableSortSettings,
-} from 'nova-ui-kit'
+import { ColumnSettings, PageHeader, PaginationBar, Table } from 'nova-ui-kit'
 import { NewEntityDialog } from 'pages/project/entities/new-entity-dialog'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { STRING, translate } from 'utils/language'
-import { useColumnSettings } from 'utils/useColumnSettings'
+import { getVisibleColumns, useColumnSettings } from 'utils/useColumnSettings'
 import { usePagination } from 'utils/usePagination'
+import { useSort } from 'utils/useSort'
 import { UserPermission } from 'utils/user/types'
 import { columns } from './capture-set-columns'
 
 export const CaptureSets = () => {
   const { projectId } = useParams()
-  const [sort, setSort] = useState<TableSortSettings | undefined>({
+  const { sort, selectedSort, setSort } = useSort({
     field: 'id',
     order: 'asc',
   })
@@ -82,12 +77,11 @@ export const CaptureSets = () => {
           columns={tableColumns}
           columnSettings={columnSettings}
           onColumnSettingsChange={setColumnSettings}
+          sort={selectedSort}
         />
       </PageHeader>
       <Table
-        columns={tableColumns.filter(
-          (column) => column.id === 'actions' || !!columnSettings[column.id]
-        )}
+        columns={getVisibleColumns(tableColumns, columnSettings, selectedSort)}
         error={error}
         isLoading={isLoading}
         items={captureSets}
