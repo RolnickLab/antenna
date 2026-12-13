@@ -1,10 +1,110 @@
 .overlay,
 .details,
-.detections {
+.detections,
+.ghostFrames,
+.ghostTrail {
   position: absolute;
   width: 100%;
   height: 100%;
   vertical-align: middle;
+}
+
+// Only boxes and frame buttons take clicks: the full-size layers are transparent to the
+// pointer, so a ghost below the live boxes is still reachable where no live box covers it.
+.detections,
+.ghostFrames,
+.ghostTrail {
+  pointer-events: none;
+}
+
+.detection {
+  pointer-events: auto;
+}
+
+// The live boxes sit above every path frame, so a detection on the capture being
+// viewed is what a click lands on even where a neighbouring frame's crop covers it.
+// The path frames layer stakes no claim of its own, leaving each box to place itself.
+.detections {
+  z-index: 30;
+}
+
+.ghostTrail {
+  z-index: 1;
+}
+
+// The gap to a neighbouring frame, drawn as its own layer rather than inside the frame
+// button, which clips its contents to hold the crop and is often narrower than this text.
+.ghostGap {
+  position: absolute;
+  // The capture sets --inverse-zoom, so a label keeps one on-screen size instead of
+  // growing over the image. Scaling from the anchor point keeps it centred under its
+  // box. --label-offset is the on-screen gap below the box (see ghost-labels.ts).
+  transform: scale(var(--inverse-zoom, 1))
+    translate(-50%, var(--label-offset, 3px));
+  transform-origin: 0 0;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.62);
+  color: var(--color-generic-white);
+  font-size: 10px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.restBadge {
+  border: none;
+  cursor: default;
+  pointer-events: auto;
+
+  // The badge is already scaled by the inverse of the zoom (see .ghostGap), so this
+  // ring is in on-screen pixels as written. Dark, then the focus colour, so the ring
+  // reads apart from the badge's own dark background.
+  &:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 1px var(--color-generic-black),
+      0 0 0 3px var(--color-secondary-400);
+  }
+}
+
+// Outline and ring widths are on-screen sizes: each is divided by the zoom, so a ring
+// stays thin at high zoom instead of covering the image and the label under it.
+$inverse-zoom: var(--inverse-zoom, 1);
+
+.ghostFrame {
+  position: absolute;
+  box-sizing: border-box;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: none;
+  overflow: hidden;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: opacity 150ms ease-out;
+
+  // A box-shadow rather than an outline, so the focus ring stays thin at high zoom.
+  &:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--color-secondary-400);
+  }
+
+  img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+}
+
+// The dashed outline of a path frame, drawn over its crop.
+.ghostStroke {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
 .details {
@@ -23,23 +123,44 @@
 .detection {
   position: absolute;
   box-sizing: border-box;
-  outline: 2px solid var(--color-success);
+  padding: 0;
+  border: 0;
+  background: none;
   border-radius: 2px;
+  // Rings are box-shadows, not outlines: browsers round an outline up to 1px of the
+  // unzoomed image, which at high zoom is a thick band. A box-shadow is not rounded.
+  --box-color: var(--color-success);
+  // Empty until the box has keyboard focus; see :focus-visible below.
+  --focus-ring: 0 0 transparent;
+  // How far out the focus ring reaches: just past the box's own outermost ring.
+  --focus-outset: 4px;
+  box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--box-color),
+    var(--focus-ring);
 
   &.warning {
-    outline-color: var(--color-warning);
+    --box-color: var(--color-warning);
   }
 
   &.alert {
-    outline-color: var(--color-destructive);
+    --box-color: var(--color-destructive);
   }
 
   &.filtered {
-    outline: 2px solid var(--color-neutral-500);
+    --box-color: var(--color-neutral-500);
   }
 
+  // A selected box keeps the colour of its confidence score. From the box outwards:
+  // 2px white to set it apart from the others, 3px of the score colour, 2px dark to keep
+  // it visible on light backgrounds such as a white sheet, then a soft glow. The dark
+  // ring ends 7px out, which is SELECTED_RING_OUTSET in ghost-labels.ts; change both.
   &.active {
-    outline: 2px solid var(--color-secondary-400);
+    --focus-outset: 9px;
+    box-shadow: 0 0 0 calc(2px * #{$inverse-zoom}) var(--color-generic-white),
+      0 0 0 calc(5px * #{$inverse-zoom}) var(--box-color),
+      0 0 0 calc(7px * #{$inverse-zoom}) var(--color-generic-black),
+      var(--focus-ring),
+      0 0 calc(12px * #{$inverse-zoom}) calc(8px * #{$inverse-zoom})
+        color-mix(in srgb, var(--color-generic-white) 45%, transparent);
   }
 
   &.clickable {
@@ -47,4 +168,18 @@
       cursor: pointer;
     }
   }
+
+  // Keyboard focus adds a 2px ring in the path frames' focus colour outside the box's
+  // own rings, kept as a box-shadow so it stays thin at high zoom.
+  &:focus-visible {
+    outline: none;
+    --focus-ring: 0 0 0 calc(var(--focus-outset) * #{$inverse-zoom})
+      var(--color-secondary-400);
+  }
+}
+
+// Radix fades a panel out when its box is panned out of view; a faded panel must not
+// keep catching clicks meant for the capture under it.
+.panel[style*='opacity: 0'] {
+  pointer-events: none;
 }

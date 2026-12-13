@@ -1,0 +1,106 @@
+import { fireEvent, render, screen } from '@testing-library/react'
+import { CaptureDetection } from 'data-services/models/capture'
+import { MemoryRouter } from 'react-router-dom'
+import { CaptureDetections } from './capture'
+
+// The detail dialog pulls in the whole occurrence page, which these tests never open.
+jest.mock('pages/occurrence-details/occurrence-details', () => ({
+  OccurrenceDetails: () => null,
+  TABS: { FIELDS: 'fields' },
+}))
+
+class ResizeObserverStub {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+
+const STYLE = { height: '10%', left: '10%', top: '10%', width: '10%' }
+
+const detection = (
+  id: string,
+  extra: Partial<CaptureDetection> = {}
+): CaptureDetection => ({
+  bbox: [0, 0, 10, 10],
+  id,
+  label: `Species ${id}`,
+  occurrenceMeetsCriteria: true,
+  score: 0.8,
+  scoreLabel: '0.80',
+  ...extra,
+})
+
+const renderDetections = (
+  detections: CaptureDetection[],
+  initialEntry = '/sessions/1'
+) =>
+  render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <CaptureDetections
+        boxStyles={Object.fromEntries(detections.map((d) => [d.id, STYLE]))}
+        defaultFilters={false}
+        detections={detections}
+        onHidePath={jest.fn()}
+        onShowPath={jest.fn()}
+        showDetections
+      />
+    </MemoryRouter>
+  )
+
+// The detection box is the only toggle button; the panel repeats the name as a plain button.
+const box = (name: RegExp) =>
+  screen
+    .getAllByRole('button', { name })
+    .find((button) => button.hasAttribute('aria-pressed')) as HTMLElement
+const closeButton = () =>
+  screen.queryByRole('button', { name: 'Hide this panel' })
+
+beforeAll(() => {
+  window.ResizeObserver = ResizeObserverStub
+})
+
+describe('detection panels on a capture', () => {
+  test('the close button puts away a panel opened by hovering', () => {
+    renderDetections([detection('1', { occurrenceId: '11' })])
+
+    fireEvent.mouseEnter(box(/Species 1/))
+    expect(closeButton()).toBeInTheDocument()
+
+    fireEvent.click(closeButton() as HTMLElement)
+    expect(closeButton()).not.toBeInTheDocument()
+  })
+
+  test('Escape puts away a panel opened by hovering', () => {
+    renderDetections([detection('1', { occurrenceId: '11' })])
+
+    fireEvent.mouseEnter(box(/Species 1/))
+    expect(closeButton()).toBeInTheDocument()
+
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: 'Escape',
+    })
+    expect(closeButton()).not.toBeInTheDocument()
+  })
+
+  test('closing a selected panel keeps the occurrence selected', () => {
+    renderDetections(
+      [detection('1', { occurrenceId: '11' })],
+      '/sessions/1?occurrence=11'
+    )
+
+    expect(box(/Species 1/)).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(closeButton() as HTMLElement)
+
+    expect(closeButton()).not.toBeInTheDocument()
+    expect(box(/Species 1/)).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  test('a detection without an occurrence still shows its score on hover', () => {
+    renderDetections([detection('2', { label: 'Loose detection' })])
+
+    fireEvent.mouseEnter(screen.getByRole('button', { name: /2/ }))
+
+    expect(screen.getAllByText('Loose detection').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('0.80').length).toBeGreaterThan(0)
+  })
+})

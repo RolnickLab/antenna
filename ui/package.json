@@ -70,7 +70,10 @@
     ],
     "setupFilesAfterEnv": [
       "<rootDir>/src/setupTests.ts"
-    ]
+    ],
+    "moduleNameMapper": {
+      "\\.(css|scss)$": "<rootDir>/src/utils/styleMock.ts"
+    }
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^5.14.1",
