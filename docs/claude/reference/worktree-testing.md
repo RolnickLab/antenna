@@ -58,6 +58,19 @@ docker compose -p antenna-<branch> up -d
 docker compose -p antenna-<branch> down -v   # -v also drops the duplicate volumes
 ```
 
+**Running the CI test stack in parallel.** `docker-compose.ci.yml` publishes no host ports, so a
+second test stack needs only its own project name:
+
+```bash
+docker compose -f docker-compose.ci.yml -p antenna-ci-<branch> run --rm django python manage.py test <label>
+docker compose -f docker-compose.ci.yml -p antenna-ci-<branch> down -v   # cleanup
+```
+
+Check the test count in the output ("Ran N tests", or pytest's "N passed"), not only the exit
+status. A `-k` pattern that matches nothing runs zero tests and still exits with status 0. If you
+pipe the output, for example to `tail`, the shell reports the status of the last command in the
+pipe; use `set -o pipefail`.
+
 #### When to pick which
 
 - Code-only change, need real data → **A**
