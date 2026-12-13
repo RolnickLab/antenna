@@ -619,7 +619,7 @@ class ClassificationAdmin(IdSearchAdminMixin, admin.ModelAdmin[Classification]):
         # just to display their length.
         return (
             qs.select_related("taxon", "detection", "detection__source_image", "detection__source_image__project")
-            .defer("scores", "logits")
+            .without_large_fields()
             .annotate(
                 detection_date=models.F("detection__timestamp"),
                 scores_count=Coalesce(

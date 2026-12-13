@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, models
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from guardian.shortcuts import assign_perm, get_perms, remove_perm
@@ -55,6 +55,7 @@ from ami.tests.fixtures.main import (
     create_taxa,
     setup_test_project,
 )
+from ami.tests.fixtures.queries import no_query_cache
 from ami.tests.fixtures.storage import populate_bucket
 from ami.users.models import User
 from ami.users.roles import (
@@ -4181,6 +4182,31 @@ class TestOccurrenceDetailQueryCount(APITestCase):
         # silent reintroduction of N+1 in the shared serializer base.
         self.assertLess(count, 20, f"Detail endpoint took {count} queries (likely N+1 regression)")
 
+    def test_detail_does_not_load_per_class_score_arrays(self):
+        """The detail view never renders a classification's logits or scores arrays, so it must not select them.
+
+        Each array holds one float per class the model knows; loading them for every frame of a
+        long track made the page take minutes.
+        """
+        from django.test.utils import CaptureQueriesContext
+
+        create_occurrences(deployment=self.deployment, num=2, determination_score=0.9)
+        occurrence_id = Occurrence.objects.filter(project=self.project).values_list("pk", flat=True).first()
+        with CaptureQueriesContext(connection) as ctx:
+            res = self.client.get(f"/api/v2/occurrences/{occurrence_id}/?project_id={self.project.pk}")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        # The per-frame prefetch is the query that grows with track length.
+        classification_selects = [
+            q["sql"]
+            for q in ctx.captured_queries
+            if 'FROM "main_classification"' in q["sql"] and '"main_classification"."detection_id" IN (' in q["sql"]
+        ]
+        self.assertTrue(classification_selects, "expected the detail view to prefetch each frame's classifications")
+        for sql in classification_selects:
+            # Any table alias: the applied_to self-join selects its columns as e.g. T5."logits".
+            selected_columns = sql.split(" FROM ", 1)[0]
+            self.assertNotRegex(selected_columns, r'\."(logits|scores)"')
+
     def test_detail_query_count_does_not_scale_with_detections(self):
         """Detail with many detections per occurrence must not multiply queries.
 
@@ -4226,6 +4252,59 @@ class TestOccurrenceDetailQueryCount(APITestCase):
             20,
             f"Detail with 9 detections × 4 classifications took {count} queries — N+1 regression",
         )
+
+
+class TestCaptureDetailDetectionPrefetch(APITestCase):
+    """The capture detail in the session view must not load data its detections never show."""
+
+    def setUp(self):
+        self.project, self.deployment = setup_test_project()
+        create_taxa(self.project)
+        create_captures(deployment=self.deployment, num_nights=1, images_per_night=5)
+        create_occurrences(deployment=self.deployment, num=3, determination_score=0.9)
+        self.user = User.objects.create_user(email="capture-detail@insectai.org", is_staff=False, is_superuser=False)
+        self.client.force_authenticate(user=self.user)
+
+    def test_detection_prefetch_does_not_touch_classifications(self):
+        """The detection prefetch must not join or load classification rows.
+
+        The capture view shows each occurrence's stored score and links to the classifications
+        endpoint. A join from detections to every classification in their occurrences grows with
+        track length, and the per-class arrays are large, so neither may come back.
+        """
+        from django.test.utils import CaptureQueriesContext
+
+        capture = SourceImage.objects.filter(deployment=self.deployment, detections__isnull=False).first()
+        self.assertIsNotNone(capture)
+        with no_query_cache(), CaptureQueriesContext(connection) as ctx:
+            res = self.client.get(f"/api/v2/captures/{capture.pk}/?project_id={self.project.pk}")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertTrue(res.json()["detections"], "expected the capture to have detections")
+
+        detection_prefetches = [
+            q["sql"]
+            for q in ctx.captured_queries
+            if 'FROM "main_detection"' in q["sql"] and '"main_detection"."source_image_id" IN (' in q["sql"]
+        ]
+        self.assertTrue(detection_prefetches, "expected the capture view to prefetch its detections")
+        for sql in detection_prefetches:
+            self.assertNotIn("main_classification", sql)
+            self.assertNotIn('"main_detection"."similarity_vector"', sql)
+        for q in ctx.captured_queries:
+            self.assertNotRegex(q["sql"], r'\."(logits|scores)"')
+
+
+class TestWithoutLargeFields(SimpleTestCase):
+    def test_relation_must_be_a_selected_foreign_key(self):
+        """Naming a relation the query does not join must fail, because its columns would not be skipped."""
+        with self.assertRaises(ValueError):
+            Classification.objects.without_large_fields("applied_to")
+        with self.assertRaises(ValueError):
+            Classification.objects.select_related("taxon").without_large_fields("score")
+        qs = Classification.objects.select_related("applied_to__algorithm").without_large_fields("applied_to")
+        deferred, is_defer = qs.query.deferred_loading
+        self.assertTrue(is_defer)
+        self.assertEqual(deferred, {"logits", "scores", "applied_to__logits", "applied_to__scores"})
 
 
 class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):

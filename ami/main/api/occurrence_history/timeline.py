@@ -153,12 +153,11 @@ def _classifications_created_by(
             detection__occurrence=occurrence, algorithm_result_id__in=[result.pk for result in results]
         )
         .select_related("taxon", "algorithm")
-        # The score arrays can hold tens of thousands of values per row and are not shown here.
-        .defer("scores", "logits")
+        .without_large_fields()
         .order_by("-score", "-pk")
     )
-    # A separate query, not select_related("applied_to"): .defer() does not reach a self-join,
-    # so the replaced rows' score arrays would load.
+    # A separate query loads only the few fields the timeline shows for each replaced
+    # classification, which a select_related("applied_to") join would not limit.
     replaced_ids = {c.applied_to_id for c in created if c.applied_to_id is not None}
     replaced = (
         {
@@ -190,7 +189,9 @@ def _one_prediction_per_algorithm(occurrence: Occurrence) -> list[Classification
         return (score, prediction.terminal, prediction.created_at, prediction.pk)
 
     best: dict[int | None, Classification] = {}
-    for prediction in occurrence.predictions().select_related("job").defer("scores", "logits", *JOB_FIELDS_NOT_SHOWN):
+    for prediction in (
+        occurrence.predictions().select_related("job").without_large_fields().defer(*JOB_FIELDS_NOT_SHOWN)
+    ):
         current = best.get(prediction.algorithm_id)
         if current is None or rank(prediction) > rank(current):
             best[prediction.algorithm_id] = prediction

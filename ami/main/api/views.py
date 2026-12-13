@@ -800,8 +800,8 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
 
         prefetch_queryset = (
             Detection.objects.valid()
+            .without_large_fields()
             .annotate(
-                determination_score=models.Max("occurrence__detections__classifications__score"),
                 # Store whether this occurrence should be included based on default filters
                 occurrence_meets_criteria=models.Case(
                     models.When(
