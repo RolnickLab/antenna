@@ -72,6 +72,7 @@ from ami.main.models_future.taxonomy import (  # noqa: F401
     TaxonQuerySet,
     verified_taxon_counts,
 )
+from ami.ml.classification_arrays import class_probabilities
 from ami.ml.schemas import BoundingBox
 from ami.users.models import User
 from ami.utils.media import calculate_file_checksum, extract_timestamp, fetch_image_content
@@ -2322,12 +2323,21 @@ class Classification(BaseModel):
         default=True, help_text="Is this the final classification from a series of classifiers in a pipeline?"
     )
     logits = ArrayField(
-        models.FloatField(), null=True, help_text="The raw output of the last fully connected layer of the model"
+        models.FloatField(),
+        null=True,
+        help_text=(
+            "The raw output of the last fully connected layer of the model, one value per class. "
+            "Always stored: the probabilities are computed from it."
+        ),
     )
     scores = ArrayField(
         models.FloatField(),
         null=True,
-        help_text="The probabilities the model, calibrated by the model maker, likely the softmax output",
+        help_text=(
+            "Deprecated, to be removed: the probability per class as reported by the model. "
+            "Stored only when it differs from what the logits give, such as calibrated scores, "
+            "and on older rows without logits. Read probabilities with probabilities()."
+        ),
     )
     category_map = models.ForeignKey("ml.AlgorithmCategoryMap", on_delete=models.PROTECT, null=True)
 
@@ -2399,15 +2409,20 @@ class Classification(BaseModel):
             f"#{self.pk} to Taxon #{self.taxon_id} ({self.score:.2f}) by Algorithm #{self.algorithm_id} ({terminal})"
         )
 
+    def probabilities(self) -> list[float]:
+        """
+        Return the probability per class: softmax(logits), or the stored scores for rows without logits.
+
+        The logits are the primary source. The ``scores`` field is read only for older rows
+        and masked rows that have no logits. See ``ami.ml.classification_arrays``.
+        """
+        return class_probabilities(self.logits, self.scores)
+
     def top_scores_with_index(self, n: int | None = None) -> typing.Iterable[tuple[int, float]]:
         """
         Return the scores with their index, but sorted by score.
         """
-        if self.scores:
-            top_scores_by_index = sorted(enumerate(self.scores), key=lambda x: x[1], reverse=True)[:n]
-            return top_scores_by_index
-        else:
-            return []
+        return sorted(enumerate(self.probabilities()), key=lambda x: x[1], reverse=True)[:n]
 
     def predictions(self, sort=True) -> typing.Iterable[tuple[str, float]]:
         """
@@ -2415,7 +2430,7 @@ class Classification(BaseModel):
         """
         if not self.category_map:
             raise ValueError("Classification must have a category map to get predictions.")
-        scores = self.scores or []
+        scores = self.probabilities()
         preds = zip(self.category_map.labels, scores)
         if sort:
             return sorted(preds, key=lambda x: x[1], reverse=True)
@@ -2431,7 +2446,7 @@ class Classification(BaseModel):
         """
         if not self.category_map:
             raise ValueError("Classification must have a category map to get predictions.")
-        scores = self.scores or []
+        scores = self.probabilities()
         category_data_with_taxa = self.category_map.with_taxa()
         taxa_sorted_by_index = [cat["taxon"] for cat in sorted(category_data_with_taxa, key=lambda cat: cat["index"])]
         preds = zip(taxa_sorted_by_index, scores)

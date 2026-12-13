@@ -9,7 +9,6 @@ link, the persisted output algorithm, and both admin scopes (collection / single
 occurrence) end to end through ``ClassMaskingTask.run()``.
 """
 import datetime
-import math
 import pathlib
 import uuid
 from unittest import mock
@@ -36,13 +35,11 @@ from ami.ml.models.algorithm import AlgorithmTaskType
 from ami.ml.post_processing.class_masking import ClassMaskingTask, make_classifications_filtered_by_taxa_list
 from ami.tests.fixtures.main import create_taxa, setup_test_project
 from ami.users.models import User
+from ami.utils.stats import softmax
 
 
 def _softmax(logits: list[float]) -> list[float]:
-    shifted = [x - max(logits) for x in logits]
-    exp = [math.exp(x) for x in shifted]
-    total = sum(exp)
-    return [e / total for e in exp]
+    return softmax(logits).tolist()
 
 
 class TestPostProcessingClassMasking(TestCase):
@@ -204,6 +201,77 @@ class TestPostProcessingClassMasking(TestCase):
         original.refresh_from_db()
         self.assertTrue(original.terminal, "Nothing masked, so the source stays terminal")
         self.assertEqual(Classification.objects.filter(detection=det).count(), 1, "No new classification created")
+
+    def _mask_keep_first_two(self, classification: Classification, key: str) -> None:
+        taxa_list = TaxaList.objects.create(name=f"Keep first two ({key})")
+        taxa_list.taxa.set(self.species_taxa[:2])
+        new_algorithm = Algorithm.objects.create(
+            name=key,
+            key=key,
+            task_type=AlgorithmTaskType.CLASSIFICATION.value,
+            category_map=self.algorithm.category_map,
+        )
+        make_classifications_filtered_by_taxa_list(
+            classifications=Classification.objects.filter(pk=classification.pk),
+            taxa_list=taxa_list,
+            algorithm=self.algorithm,
+            new_algorithm=new_algorithm,
+        )
+
+    def test_source_without_scores_is_masked_from_logits(self):
+        """A source that stores only logits is masked from softmax(logits)."""
+        logits = [2.0, 1.0, 5.0]
+        det, _ = self._detection_with_occurrence()
+        original = self._create_classification_with_logits(det, self.species_taxa[2], _softmax(logits), logits)
+        Classification.objects.filter(pk=original.pk).update(scores=None)
+
+        self._mask_keep_first_two(original, "masked_no_scores")
+
+        new_clf = Classification.objects.get(detection=det, terminal=True)
+        self.assertEqual(new_clf.taxon, self.species_taxa[0])
+
+    def test_source_without_logits_is_masked_from_scores(self):
+        """A source that stores only scores, such as an older row, is in the scope and masked from them."""
+        scores = _softmax([2.0, 1.0, 5.0])
+        det, _ = self._detection_with_occurrence()
+        original = self._create_classification_with_logits(det, self.species_taxa[2], scores, None)
+        taxa_list = TaxaList.objects.create(name="Keep first two (no logits)")
+        taxa_list.taxa.set(self.species_taxa[:2])
+        task = ClassMaskingTask(
+            source_image_collection_id=self.collection.pk,
+            taxa_list_id=taxa_list.pk,
+            algorithm_id=self.algorithm.pk,
+        )
+        masking_algorithm = task._get_or_create_masking_algorithm(
+            self.algorithm, taxa_list, reweight=task.config.reweight
+        )
+        scoped, _ = task._scoped_classifications(task.config, self.algorithm, masking_algorithm)
+        self.assertIn(original.pk, set(scoped.values_list("pk", flat=True)), "A scores-only row is in scope")
+
+        make_classifications_filtered_by_taxa_list(
+            classifications=scoped.filter(pk=original.pk),
+            taxa_list=taxa_list,
+            algorithm=self.algorithm,
+            new_algorithm=masking_algorithm,
+        )
+
+        new_clf = Classification.objects.get(detection=det, terminal=True)
+        self.assertEqual(new_clf.taxon, self.species_taxa[0])
+        self.assertAlmostEqual(new_clf.score, scores[0] / (scores[0] + scores[1]), places=6)
+
+    def test_source_whose_logits_are_probabilities_is_masked_from_them(self):
+        """Some older rows store the softmax output in ``logits``. They are masked as
+        probabilities, not passed through softmax again, which would flatten the score."""
+        scores = _softmax([2.0, 1.0, 5.0])
+        det, _ = self._detection_with_occurrence()
+        original = self._create_classification_with_logits(det, self.species_taxa[2], scores, list(scores))
+        Classification.objects.filter(pk=original.pk).update(scores=None)
+
+        self._mask_keep_first_two(original, "masked_prob_logits")
+
+        new_clf = Classification.objects.get(detection=det, terminal=True)
+        self.assertEqual(new_clf.taxon, self.species_taxa[0])
+        self.assertAlmostEqual(new_clf.score, scores[0] / (scores[0] + scores[1]), places=6)
 
     def test_all_classes_excluded_raises(self):
         # A taxa list sharing nothing with the category map leaves no class to keep.
@@ -897,7 +965,8 @@ class TestPostProcessingClassMasking(TestCase):
         original_fetch_all = QuerySet._fetch_all
 
         def _fail_on_scope_rows(self_qs):
-            if self_qs.model is Classification and "scores" in self_qs.query.deferred_loading[0]:
+            # The batch read is the only Classification read made with the query cache off.
+            if self_qs.model is Classification and not getattr(LOCAL_STORAGE, "cachalot_enabled", True):
                 raise RuntimeError("batch read failed")
             original_fetch_all(self_qs)
 
@@ -911,49 +980,13 @@ class TestPostProcessingClassMasking(TestCase):
                 )
         self.assertTrue(LOCAL_STORAGE.cachalot_enabled)
 
-    def test_scope_does_not_fetch_the_unused_scores_column(self):
-        """``scores`` is never read while masking, and it is as large as ``logits``
-        (~140 kB per row for a 29,176-class algorithm), so fetching it doubles what
-        every batch transfers and parses for nothing."""
-        taxa_list, pks = self._make_scope(2, "Deferred scores list")
-        scope = Classification.objects.filter(pk__in=pks, terminal=True)
-
-        # Record how each scope row arrived the first time it was read, which is the
-        # batch read. Later reads of the same row come from occurrence.save()
-        # recomputing a determination, which legitimately selects every column.
-        scope_pks = set(pks)
-        deferred_on_arrival: dict[int, set[str]] = {}
-        original_fetch_all = QuerySet._fetch_all
-
-        def _record(self_qs):
-            already_cached = self_qs._result_cache is not None
-            original_fetch_all(self_qs)
-            if already_cached:
-                return
-            for row in self_qs._result_cache:
-                if isinstance(row, Classification) and row.pk in scope_pks:
-                    deferred_on_arrival.setdefault(row.pk, row.get_deferred_fields())
-
-        with mock.patch.object(QuerySet, "_fetch_all", _record):
-            make_classifications_filtered_by_taxa_list(
-                classifications=scope,
-                taxa_list=taxa_list,
-                algorithm=self.algorithm,
-                new_algorithm=self._masking_algorithm("masked_deferred"),
-                batch_size=2,
-            )
-
-        self.assertEqual(len(deferred_on_arrival), 2, "Both scope rows should have been read")
-        self.assertTrue(
-            all("scores" in deferred for deferred in deferred_on_arrival.values()),
-            "Masking fetched the scores column, which it never reads",
-        )
-
     def test_detection_is_not_queried_once_per_row(self):
         """``classification.detection`` and ``detection.occurrence`` are read for every
         masked row, so the task's scope brings both with each batch instead of costing a
-        query per row. The per-occurrence queries that ``occurrence.save()`` issues during
-        the flush are a separate cost and are not covered here."""
+        query per row. The classification's own columns (``scores`` and ``logits``) must
+        also arrive with the batch: a deferred column would be lazy-loaded once per row.
+        The per-occurrence queries that ``occurrence.save()`` issues during the flush are a
+        separate cost and are not covered here."""
         taxa_list, pks = self._make_scope(4, "Select related list")
         task = ClassMaskingTask(
             source_image_collection_id=self.collection.pk,
@@ -981,13 +1014,14 @@ class TestPostProcessingClassMasking(TestCase):
             for q in ctx.captured_queries
             if any(
                 q["sql"].startswith(f'SELECT "{table}"."id", ') and f'WHERE "{table}"."id" = ' in q["sql"]
-                for table in ("main_detection", "main_occurrence")
+                for table in ("main_detection", "main_occurrence", "main_classification")
             )
         ]
         self.assertEqual(
             per_row_lookups,
             [],
-            f"{len(per_row_lookups)} per-row detection/occurrence lookups; expected both to come with the batch",
+            f"{len(per_row_lookups)} per-row detection/occurrence/classification lookups; "
+            "expected them to come with the batch",
         )
 
     def test_non_positive_batch_size_is_rejected(self):

@@ -131,8 +131,22 @@ class ClassificationResponse(pydantic.BaseModel):
             "Use the category map from the algorithm to get the full list of labels and metadata."
         ),
     )
-    scores: list[float] = []
-    logits: list[float] | None = None
+    scores: list[float] = pydantic.Field(
+        default=[],
+        description=(
+            "Deprecated in favour of logits: the probability per class label, in category-map order. "
+            "Optional when logits are sent. Stored only when it differs from what the logits give, "
+            "for example calibrated probabilities."
+        ),
+    )
+    logits: list[float] | None = pydantic.Field(
+        default=None,
+        description=(
+            "The raw output of the model's last layer, before softmax or calibration, in category-map order. "
+            "Antenna always stores this array and computes the probabilities from it. "
+            "Omit it if the model does not expose raw logits."
+        ),
+    )
     inference_time: float | None = None
     algorithm: AlgorithmReference
     terminal: bool = True
