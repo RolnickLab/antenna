@@ -168,6 +168,35 @@ The local environment uses a local PostgreSQL database in a Docker container.
 
     docker compose run --rm django python manage.py migrate
 
+## Updating Postgres version
+
+When a pull changes the Postgres major version in `compose/local/postgres/Dockerfile`, the new image cannot read the existing database volume. The `postgres` container stops with an error that says it found data from an older version. Do one of the following after you pull.
+
+To keep your data, first take a snapshot if you want one. Do this while the old `postgres` container is still running. The snapshot is written to `data/db/snapshots/`, and `backups` lists it.
+
+```
+docker compose exec postgres backup
+docker compose exec postgres backups
+```
+
+Then run the upgrade script. It dumps the database with the old version, replaces only the database volume, and restores the dump into the new version. It leaves the dump file in `data/db/upgrades/`. If a step fails after the old volume is removed, the script prints the commands to restore that dump.
+
+```
+compose/local/postgres/upgrade_postgres.sh
+docker compose up -d
+```
+
+To start with an empty database instead, remove only the database volume. Do not use `docker compose down -v`, because it also deletes the MinIO volume that holds your images.
+
+```
+docker compose down
+docker volume rm antenna_ami_local_postgres_data    # `docker volume ls` shows the name if your project name differs
+docker compose build postgres
+docker compose up -d
+```
+
+The CI stack never keeps its data. Use the empty-database steps with `-f docker-compose.ci.yml` added to each `docker compose` command, and remove the volume `antenna-ci_ami_ci_postgres_data`.
+
 ## Local packages
 
 All backend packages are installed in the docker containers, however for faster auto-completion and intellisense, you can install them on the host machine:
