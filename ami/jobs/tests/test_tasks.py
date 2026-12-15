@@ -1762,3 +1762,94 @@ class TestCancelCompletionRace(TransactionTestCase):
             JobState.REVOKED.value,
             f"late completion resurrected a REVOKED job to {self.job.status!r}",
         )
+
+
+class TestStaleProgressWrite(TransactionTestCase):
+    """A progress writer that read the job before another writer committed must not put any
+    stage back to an older value. If it did, a stage that reached 100% could drop back and the
+    job would stay STARTED with every result saved. Each test holds one writer between its
+    read and its write while another writer commits.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.project = Project.objects.create(name="Stale Write Project")
+        self.pipeline = Pipeline.objects.create(name="SW Pipeline", slug="sw-pipeline")
+        self.pipeline.projects.add(self.project)
+        self.collection = SourceImageCollection.objects.create(name="SW Collection", project=self.project)
+        self.job = Job.objects.create(
+            job_type_key=MLJob.key,
+            project=self.project,
+            name="Stale Write Job",
+            pipeline=self.pipeline,
+            source_image_collection=self.collection,
+            dispatch_mode=JobDispatchMode.ASYNC_API,
+            status=JobState.STARTED,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def _write_while_held(self, held: dict, other: dict):
+        """Run the ``held`` update in a thread, pause it after its read, commit ``other``, then resume it."""
+        from ami.jobs.models import JobProgress
+
+        reached_pause = threading.Event()
+        other_committed = threading.Event()
+        real_update_stage = JobProgress.update_stage
+        paused = []
+
+        def pausing_update_stage(job_progress, *args, **kwargs):
+            if threading.current_thread() is not threading.main_thread() and not paused:
+                paused.append(True)
+                reached_pause.set()
+                if not other_committed.wait(timeout=10):
+                    raise AssertionError("the other writer did not commit within the timeout")
+            return real_update_stage(job_progress, *args, **kwargs)
+
+        errors: list[BaseException] = []
+
+        def held_writer():
+            from django.db import connection
+
+            try:
+                _update_job_progress(self.job.pk, complete_state=JobState.SUCCESS, **held)
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the main thread
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        with patch.object(JobProgress, "update_stage", pausing_update_stage):
+            thread = threading.Thread(target=held_writer)
+            thread.start()
+            self.assertTrue(reached_pause.wait(timeout=10), errors)
+            _update_job_progress(self.job.pk, complete_state=JobState.SUCCESS, **other)
+            other_committed.set()
+            thread.join(timeout=20)
+        self.assertFalse(errors, errors)
+        self.job.refresh_from_db()
+
+    @patch("ami.jobs.tasks.cleanup_async_job_if_needed")
+    def test_a_stale_write_to_one_stage_keeps_another_stage_complete(self, _mock_cleanup):
+        _update_job_progress(self.job.pk, stage="collect", progress_percentage=1.0, complete_state=JobState.SUCCESS)
+        _update_job_progress(self.job.pk, stage="process", progress_percentage=5 / 6, complete_state=JobState.SUCCESS)
+
+        self._write_while_held(
+            held={"stage": "results", "progress_percentage": 1.0},
+            other={"stage": "process", "progress_percentage": 1.0},
+        )
+
+        self.assertEqual(self.job.progress.get_stage("process").progress, 1.0)
+        self.assertEqual(self.job.progress.get_stage("results").progress, 1.0)
+        self.assertEqual(self.job.status, JobState.SUCCESS.value)
+
+    @patch("ami.jobs.tasks.cleanup_async_job_if_needed")
+    def test_a_stale_write_does_not_lower_its_own_stage(self, _mock_cleanup):
+        _update_job_progress(self.job.pk, stage="process", progress_percentage=4 / 6, complete_state=JobState.SUCCESS)
+
+        self._write_while_held(
+            held={"stage": "process", "progress_percentage": 5 / 6},
+            other={"stage": "process", "progress_percentage": 1.0},
+        )
+
+        self.assertEqual(self.job.progress.get_stage("process").progress, 1.0)
