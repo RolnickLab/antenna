@@ -201,4 +201,5 @@ lost-result ticket; ADC #149-style payload size for full logits (~318 KB per det
 - #992: logits stay rounded to 4 decimal places.
 - The Taxon create race fix is open as #1604 and is merged into this branch so the async CI job runs with it. Local CI on this branch: 995 tests OK, and the async e2e job passed 3 runs out of 3.
 - The results-stage counters in job progress can undercount by one batch (5 captures shown for 6 saved). That is the documented trade-off from #1261, not data loss: the e2e script counts the saved rows.
-- Landing order: #1604, #1513, #1252, #992, #952.
+- Correction (2026-12-14): the taxon race was not what hung the async CI job. A GitHub run with #1604 applied hung again with all 6 results saved and Process stuck at 83.3%. The cause is a lost update in `_update_job_progress` (`ami/jobs/tasks.py`): a stale writer saves the whole progress JSON and puts a stage back to an older value. #1613 makes each write a compare-and-swap on `updated_at`, and it is merged into this branch.
+- Landing order: #1604, #1613, #1513, #1252, #992, #952.
