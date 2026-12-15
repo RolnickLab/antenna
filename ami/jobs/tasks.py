@@ -10,6 +10,7 @@ from asgiref.sync import async_to_sync, sync_to_async
 from cachalot.api import cachalot_disabled
 from celery.signals import task_failure, task_postrun, task_prerun
 from django.db import transaction
+from django.utils import timezone
 from redis.exceptions import RedisError
 
 from ami.main.checks.schemas import IntegrityCheckResult
@@ -595,127 +596,146 @@ def _log_job_throughput(job, stage: str) -> None:
     )
 
 
+# Compare-and-swap attempts for a job progress write before the last, row-locking one.
+PROGRESS_WRITE_ATTEMPTS = 5
+
+
+class _ProgressChangedSinceRead(Exception):
+    pass
+
+
 def _update_job_progress(
     job_id: int, stage: str, progress_percentage: float, complete_state: "JobState", **state_params
 ) -> None:
     from ami.jobs.models import Job, JobState  # avoid circular import
 
-    # NOTE: Previously this used `select_for_update()` inside `transaction.atomic()`
-    # to serialize concurrent progress updates for the same job. Under concurrent
-    # async_api result processing that serialization became a bottleneck: every
-    # ML result task queued a contending exclusive lock on the `jobs_job` row,
-    # stacking behind gunicorn view threads also holding the row under
-    # ATOMIC_REQUESTS. The `max()` guard below still prevents progress regression
-    # between concurrent workers; the trade-off is that accumulated counts
-    # (detections/classifications/captures) can drift by one batch under race —
-    # cosmetic only, since the underlying `Detection`/`Classification` rows are
-    # written authoritatively by `save_results` before this function runs.
-    # See issue #1256 and PR #1261.
-    with transaction.atomic():
-        job = Job.objects.get(pk=job_id)
-
-        # For results stage, accumulate detections/classifications/captures counts
-        if stage == "results":
-            current_detections, current_classifications, current_captures = _get_current_counts_from_job_progress(
-                job, stage
-            )
-
-            # Add new counts to existing counts
-            new_detections = state_params.get("detections", 0)
-            new_classifications = state_params.get("classifications", 0)
-            new_captures = state_params.get("captures", 0)
-
-            state_params["detections"] = current_detections + new_detections
-            state_params["classifications"] = current_classifications + new_classifications
-            state_params["captures"] = current_captures + new_captures
-
-        # Don't overwrite a stage with a stale progress value.
-        # This guards against the race where a slower worker calls _update_job_progress
-        # after a faster worker has already marked further progress.
-        passed_progress = progress_percentage
-        existing_progress: float | None = None
-        try:
-            existing_stage = job.progress.get_stage(stage)
-            existing_progress = existing_stage.progress
-            progress_percentage = max(existing_stage.progress, progress_percentage)
-            # Explicitly preserve FAILURE: once a stage is marked FAILURE it should
-            # never regress to a non-failure state, regardless of enum ordering.
-            if existing_stage.status == JobState.FAILURE:
-                complete_state = JobState.FAILURE
-        except (ValueError, AttributeError):
-            pass  # Stage doesn't exist yet; proceed normally
-
-        # Diagnostic: when max() lifts the percentage to 1.0 from a partial value
-        # this worker computed, surface it. A legitimate jump means another
-        # worker concurrently completed the stage; an unexpected jump (e.g. the
-        # premature-cleanup pattern described in docs/claude/processing-lifecycle.md
-        # as "Bug B") is otherwise invisible.
-        if existing_progress is not None and progress_percentage >= 1.0 and passed_progress < 1.0:
-            job.logger.warning(
-                f"Stage '{stage}' progress lifted to 100% by max() guard: "
-                f"this worker passed {passed_progress*100:.1f}%, DB had {existing_progress*100:.1f}%. "
-                f"If no other worker just legitimately finished this stage, this is a state-race symptom."
-            )
-
-        # Determine the status to write:
-        # - Stage complete (100%): use complete_state (SUCCESS or FAILURE)
-        # - Stage incomplete but FAILURE already determined: keep FAILURE visible
-        # - Stage incomplete, no failure: mark as in-progress (STARTED)
-        if progress_percentage >= 1.0:
-            status = complete_state
-        elif complete_state == JobState.FAILURE:
-            status = JobState.FAILURE
-        else:
-            status = JobState.STARTED
-
-        job.progress.update_stage(
-            stage,
-            status=status,
-            progress=progress_percentage,
-            **state_params,
+    # Writers do not take a row lock up front: under concurrent async_api results that
+    # lock became a bottleneck (#1256, #1261). Instead each write is a compare-and-swap
+    # on updated_at, so a writer that read a stale job merges again rather than putting
+    # another stage (or this one) back to an older value, which can leave a job STARTED
+    # forever. The last attempt locks the row so the write always lands.
+    requested_percentage, requested_state, requested_params = progress_percentage, complete_state, state_params
+    for attempt in range(PROGRESS_WRITE_ATTEMPTS):
+        lock = attempt == PROGRESS_WRITE_ATTEMPTS - 1
+        progress_percentage, complete_state, state_params = (
+            requested_percentage,
+            requested_state,
+            dict(requested_params),
         )
-        became_complete = job.progress.is_complete()
-        job.logger.info(f"Updated job {job_id} progress in stage '{stage}' to {progress_percentage*100}%")
-
-        if became_complete:
-            # Flip to terminal only from a non-terminal status, as one
-            # statement-scope UPDATE: a stale read-modify-write can't clobber it,
-            # and unlike the select_for_update removed in #1261 it holds no row
-            # lock. A job already moved to terminal/CANCELING (by another worker,
-            # the reaper, or a cancel) is left alone — we don't resurrect a
-            # revoked job into SUCCESS. See #1337.
-            now = datetime.datetime.now()  # naive, local time
-            transitioned = Job.objects.filter(
-                pk=job_id,
-                status__in=JobState.finalizable_states(),
-            ).update(status=complete_state, finished_at=now)
-            if transitioned:
-                job.status = complete_state
-                job.finished_at = now
-                # Advance summary.status only when the transition fired, else an
-                # already-terminal job's JSONB would disagree with its column.
-                job.progress.summary.status = complete_state
-            else:
-                # Work completed but the guard found the job already terminal/CANCELING,
-                # so the completion was not applied. Usually legitimate (a cancel or the
-                # reaper won the race); if frequent it points to a premature terminal
-                # verdict. Observation only; see #1337.
-                job.logger.warning(
-                    "Stage '%s' completed but the job was already in a terminal state; not applying %s.",
-                    stage,
-                    complete_state,
-                )
-
-        # status/finished_at are deliberately NOT in this save() — only the
-        # guarded UPDATE above writes them. Folding them back in reopens #1337.
-        # Narrow update_fields so a concurrent append to progress.errors/logs
-        # isn't clobbered; updated_at explicit because auto_now skips when
-        # update_fields is given.
-        job.save(update_fields=["progress", "updated_at"])
         try:
-            _log_job_throughput(job, stage)
-        except Exception as e:
-            logger.warning("Throughput log failed for job %s: %s", job_id, e)
+            with transaction.atomic():
+                job = (Job.objects.select_for_update() if lock else Job.objects).get(pk=job_id)
+                read_updated_at = job.updated_at
+
+                # For results stage, accumulate detections/classifications/captures counts
+                if stage == "results":
+                    (
+                        current_detections,
+                        current_classifications,
+                        current_captures,
+                    ) = _get_current_counts_from_job_progress(job, stage)
+
+                    # Add new counts to existing counts
+                    new_detections = state_params.get("detections", 0)
+                    new_classifications = state_params.get("classifications", 0)
+                    new_captures = state_params.get("captures", 0)
+
+                    state_params["detections"] = current_detections + new_detections
+                    state_params["classifications"] = current_classifications + new_classifications
+                    state_params["captures"] = current_captures + new_captures
+
+                # Don't overwrite a stage with a stale progress value.
+                # This guards against the race where a slower worker calls _update_job_progress
+                # after a faster worker has already marked further progress.
+                passed_progress = progress_percentage
+                existing_progress: float | None = None
+                try:
+                    existing_stage = job.progress.get_stage(stage)
+                    existing_progress = existing_stage.progress
+                    progress_percentage = max(existing_stage.progress, progress_percentage)
+                    # Explicitly preserve FAILURE: once a stage is marked FAILURE it should
+                    # never regress to a non-failure state, regardless of enum ordering.
+                    if existing_stage.status == JobState.FAILURE:
+                        complete_state = JobState.FAILURE
+                except (ValueError, AttributeError):
+                    pass  # Stage doesn't exist yet; proceed normally
+
+                # Diagnostic: when max() lifts the percentage to 1.0 from a partial value
+                # this worker computed, surface it. A legitimate jump means another
+                # worker concurrently completed the stage; an unexpected jump (e.g. the
+                # premature-cleanup pattern described in docs/claude/processing-lifecycle.md
+                # as "Bug B") is otherwise invisible.
+                if existing_progress is not None and progress_percentage >= 1.0 and passed_progress < 1.0:
+                    job.logger.warning(
+                        f"Stage '{stage}' progress lifted to 100% by max() guard: "
+                        f"this worker passed {passed_progress*100:.1f}%, DB had {existing_progress*100:.1f}%. "
+                        f"If no other worker just legitimately finished this stage, this is a state-race symptom."
+                    )
+
+                # Determine the status to write:
+                # - Stage complete (100%): use complete_state (SUCCESS or FAILURE)
+                # - Stage incomplete but FAILURE already determined: keep FAILURE visible
+                # - Stage incomplete, no failure: mark as in-progress (STARTED)
+                if progress_percentage >= 1.0:
+                    status = complete_state
+                elif complete_state == JobState.FAILURE:
+                    status = JobState.FAILURE
+                else:
+                    status = JobState.STARTED
+
+                job.progress.update_stage(
+                    stage,
+                    status=status,
+                    progress=progress_percentage,
+                    **state_params,
+                )
+                became_complete = job.progress.is_complete()
+                job.logger.info(f"Updated job {job_id} progress in stage '{stage}' to {progress_percentage*100}%")
+
+                if became_complete:
+                    # Flip to terminal only from a non-terminal status, as one
+                    # statement-scope UPDATE: a stale read-modify-write can't clobber it,
+                    # and unlike the select_for_update removed in #1261 it holds no row
+                    # lock. A job already moved to terminal/CANCELING (by another worker,
+                    # the reaper, or a cancel) is left alone — we don't resurrect a
+                    # revoked job into SUCCESS. See #1337.
+                    now = datetime.datetime.now()  # naive, local time
+                    transitioned = Job.objects.filter(
+                        pk=job_id,
+                        status__in=JobState.finalizable_states(),
+                    ).update(status=complete_state, finished_at=now)
+                    if transitioned:
+                        job.status = complete_state
+                        job.finished_at = now
+                        # Advance summary.status only when the transition fired, else an
+                        # already-terminal job's JSONB would disagree with its column.
+                        job.progress.summary.status = complete_state
+                    else:
+                        # Work completed but the guard found the job already terminal/CANCELING,
+                        # so the completion was not applied. Usually legitimate (a cancel or the
+                        # reaper won the race); if frequent it points to a premature terminal
+                        # verdict. Observation only; see #1337.
+                        job.logger.warning(
+                            "Stage '%s' completed but the job was already in a terminal state; not applying %s.",
+                            stage,
+                            complete_state,
+                        )
+
+                # status/finished_at are deliberately NOT in this write — only the
+                # guarded UPDATE above writes them. Folding them back in reopens #1337.
+                saved = Job.objects.filter(pk=job_id, updated_at=read_updated_at).update(
+                    progress=job.progress, updated_at=timezone.now()
+                )
+                if not saved:
+                    # Another writer changed the job after our read: roll back and merge again.
+                    raise _ProgressChangedSinceRead
+                try:
+                    _log_job_throughput(job, stage)
+                except Exception as e:
+                    logger.warning("Throughput log failed for job %s: %s", job_id, e)
+        except _ProgressChangedSinceRead:
+            continue
+        break
 
     # Clean up async resources for completed jobs that use NATS/Redis
     if job.progress.is_complete():
