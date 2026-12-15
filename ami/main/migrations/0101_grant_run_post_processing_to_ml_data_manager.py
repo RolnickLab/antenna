@@ -77,7 +77,7 @@ def revoke(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("main", "0099_classification_algorithm_result_index"),
+        ("main", "0100_remove_blogpost"),
         ("guardian", "0002_generic_permissions_index"),
     ]
 

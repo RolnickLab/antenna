@@ -40,7 +40,7 @@ services:
       context: .
       dockerfile: ./compose/local/postgres/Dockerfile
     volumes:
-      - ami_ci_postgres_data:/var/lib/postgresql/data
+      - ami_ci_postgres_data:/var/lib/postgresql
     env_file:
       - ./.envs/.ci/.postgres
 

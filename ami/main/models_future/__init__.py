@@ -8,14 +8,14 @@ Current models will be moved to:
 models/
 ├── __init__.py         # Import everything for backward compatibility
 ├── base.py             # BaseModel and mixins
-├── content.py          # Page, BlogPost
+├── pages.py            # Page
 ├── enums.py            # TaxonRank and other enums
-├── detection.py        # Detection, Classification, Occurrence
+├── detection.py        # Detection, Classification
 ├── identifications.py  # Identification
 ├── images.py           # SourceImage, Event, SourceImageCollection
 ├── filters.py          # Filters for database queries
-├── occurrence.py       # Occurrence rendering
+├── occurrences.py      # Occurrence
 ├── projects.py         # Project, Device, Site, Deployment
 ├── storage.py          # S3StorageSource, SourceImageUpload
-└── taxonomy.py         # Taxon, TaxaList, Tag
+└── taxonomy.py         # Taxon, TaxaList, Tag, and releated DB model classes and methods
 """
