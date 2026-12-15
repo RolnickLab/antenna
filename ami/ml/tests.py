@@ -2,6 +2,7 @@ import concurrent.futures
 import datetime
 import pathlib
 import unittest
+import unittest.mock
 import uuid
 
 from django.test import TestCase
@@ -22,8 +23,13 @@ from ami.main.models import (
     TaxonRank,
     group_images_into_events,
 )
-from ami.ml.models import Algorithm, Pipeline, ProcessingService
-from ami.ml.models.pipeline import collect_images, get_or_create_algorithm_and_category_map, save_results
+from ami.ml.models import Algorithm, AlgorithmCategoryMap, Pipeline, ProcessingService
+from ami.ml.models.pipeline import (
+    collect_images,
+    get_or_create_algorithm_and_category_map,
+    get_or_create_taxon_for_classification,
+    save_results,
+)
 from ami.ml.post_processing.small_size_filter import SmallSizeFilterTask
 from ami.ml.schemas import (
     AlgorithmConfigResponse,
@@ -1407,6 +1413,36 @@ class TestPipeline(TestCase):
             [image_without_real],
             "Image with failed broker dispatch must be re-yielded for processing",
         )
+
+
+class TestNewTaxonFromParallelResultSaves(TestCase):
+    """Parallel result saves that meet a label new to the database must agree on one taxon.
+
+    Workers save results for the same job concurrently, so two of them can both miss the
+    lookup for a new label and both try to create it; the second must reuse the first's row.
+    """
+
+    def test_a_taxon_created_by_another_worker_after_the_lookup_is_reused(self):
+        category_map = AlgorithmCategoryMap.objects.create(
+            labels=["Moth"], data=[{"index": 0, "label": "Moth", "taxon_rank": "SUPERFAMILY"}]
+        )
+        algorithm = Algorithm.objects.create(
+            name="Race classifier", key="race-classifier", task_type="classification", category_map=category_map
+        )
+        created_by_other_worker = Taxon.objects.create(name="Moth", rank=TaxonRank.SUPERFAMILY)
+        response = ClassificationResponse(
+            classification="Moth",
+            scores=[1.0],
+            algorithm=AlgorithmReference(name=algorithm.name, key=algorithm.key),
+            timestamp=datetime.datetime.now(),
+        )
+
+        # The lookup ran before the other worker's taxon existed.
+        with unittest.mock.patch.object(Taxon.objects, "filter", return_value=Taxon.objects.none()):
+            taxon = get_or_create_taxon_for_classification(algorithm, response)
+
+        self.assertEqual(taxon, created_by_other_worker)
+        self.assertEqual(Taxon.objects.filter(name="Moth").count(), 1)
 
 
 class TestAlgorithmCategoryMaps(TestCase):

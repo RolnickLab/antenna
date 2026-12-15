@@ -744,11 +744,14 @@ def get_or_create_taxon_for_classification(
         active=True,
     ).first()
     if not taxon:
-        taxon = Taxon.objects.create(
+        # get_or_create, not create: workers saving results in parallel can both miss the lookup
+        # for a new label, and the second create would violate the unique name and fail its save.
+        taxon, created = Taxon.objects.get_or_create(
             name=returned_taxon_name,
-            rank=label_data.get("taxon_rank", TaxonRank.UNKNOWN),
+            defaults={"rank": label_data.get("taxon_rank", TaxonRank.UNKNOWN)},
         )
-        logger.info(f"Registered new taxon {taxon}")
+        if created:
+            logger.info(f"Registered new taxon {taxon}")
 
     taxa_list.taxa.add(taxon)
     return taxon
