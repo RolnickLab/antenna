@@ -149,7 +149,7 @@ def add_object_level_permissions(
 
 
 def add_collection_level_permissions(
-    user: User | None, response_data: dict, model, project, checker: ObjectPermissionChecker | None = None
+    user: User | None, response_data: dict, model, project, checker: ObjectPermissionChecker
 ) -> dict:
     """Add collection-level permissions to the response data for a list view.
 
@@ -157,6 +157,9 @@ def add_collection_level_permissions(
     for creating new objects of the specified model type. If the user is logged in and
     is an active staff member, or if the user has create_model permission, the
     "create" permission is added to the `user_permissions` set in the `response_data`.
+
+    `checker` is the request's checker (`get_permission_checker`), so the list view reuses
+    the project permissions its rows already loaded.
     """
 
     logger.debug(f"add_collection_level_permissions model {model.__name__}, {type(model)} ")
@@ -164,7 +167,6 @@ def add_collection_level_permissions(
     if user and user.is_superuser:
         permissions.add("create")
     if user and project:
-        checker = checker or fallback_permission_checker(user)
         if f"create_{model.__name__.lower()}" in checker.get_perms(project):
             permissions.add("create")
     response_data["user_permissions"] = list(permissions)
