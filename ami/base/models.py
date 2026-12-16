@@ -1,5 +1,3 @@
-import logging
-
 from django.contrib.auth.models import AbstractUser, AnonymousUser
 from django.db import models
 from django.db.models import Q, QuerySet
@@ -7,20 +5,6 @@ from guardian.core import ObjectPermissionChecker
 
 import ami.tasks
 from ami.users.models import User
-
-logger = logging.getLogger(__name__)
-
-
-def fallback_permission_checker(user) -> ObjectPermissionChecker:
-    """
-    A fresh checker for callers that pass none, such as Celery tasks and management commands.
-
-    API serializers must pass the request's checker (ami.base.permissions.get_permission_checker),
-    or every object looks up its project's permissions again; a test fails if a list endpoint
-    reaches this. See #1430.
-    """
-    logger.debug("Permission lookup without a request checker for %s", user)
-    return ObjectPermissionChecker(user)
 
 
 def has_one_to_many_project_relation(model: type[models.Model]) -> bool:
@@ -194,20 +178,19 @@ class BaseModel(models.Model):
         holder, last = reached
         return getattr(holder, holder._meta.get_field(last).attname)
 
-    def get_user_project_perms(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
+    def get_user_project_perms(self, user, checker: ObjectPermissionChecker) -> list[str]:
         """
         Return the user's permission codenames on this instance's project, or [] without one.
 
-        Pass a checker shared across a request (see ami.base.permissions.get_permission_checker)
-        to resolve each project once per request instead of once per row. See #1430.
+        `checker` is the checker shared across the request (see
+        ami.base.permissions.get_permission_checker), so each project resolves once per request
+        instead of once per row. See #1430.
         """
         from ami.main.models import Project
 
         project_pk = self.get_project_pk()
         if project_pk is None:
             return []
-        if checker is None:
-            checker = fallback_permission_checker(user)
         # The checker keys its cache on the content type and pk only, so an unsaved
         # placeholder resolves the same permissions as the loaded project.
         return checker.get_perms(Project(pk=project_pk))
@@ -228,7 +211,7 @@ class BaseModel(models.Model):
         """Update calculated fields specific to each model."""
         pass
 
-    def _get_object_perms(self, user, checker: ObjectPermissionChecker | None = None):
+    def _get_object_perms(self, user, checker: ObjectPermissionChecker):
         """
         Get the object-level permissions for the user on this instance.
         This method retrieves permissions like `update_modelname`, `create_modelname`, etc.
@@ -280,7 +263,7 @@ class BaseModel(models.Model):
 
         return user.has_perm(permission_codename, project)
 
-    def get_user_object_permissions(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
+    def get_user_object_permissions(self, user, checker: ObjectPermissionChecker) -> list[str]:
         """
         Returns a list of object-level permissions the user has on this instance.
         This is used by frontend to determine what actions the user can perform.
@@ -303,7 +286,7 @@ class BaseModel(models.Model):
         return list(allowed_actions)
 
     def get_custom_user_permissions(
-        self, user: AbstractUser | AnonymousUser, checker: ObjectPermissionChecker | None = None
+        self, user: AbstractUser | AnonymousUser, checker: ObjectPermissionChecker
     ) -> list[str]:
         """
         Returns a list of custom permissions (not standard CRUD actions) that the user has on this instance.

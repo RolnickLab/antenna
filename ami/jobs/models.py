@@ -1404,7 +1404,7 @@ class Job(BaseModel):
         project = self.get_project() if hasattr(self, "get_project") else None
         return user.has_perm(permission_codename, project)
 
-    def get_custom_user_permissions(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
+    def get_custom_user_permissions(self, user, checker: ObjectPermissionChecker) -> list[str]:
         custom_perms = set()
         model_name = "job"
         perms = self.get_user_project_perms(user, checker)

@@ -1,7 +1,5 @@
 """API responses resolve the caller's permissions once per project per request, not once per object. See #1430."""
 
-from unittest import mock
-
 from django.contrib.auth.models import AnonymousUser
 from django.db import connection
 from django.test import TestCase
@@ -101,20 +99,15 @@ class ListPermissionTests(ListPermissionsTestBase):
         ]
         return len(ctx.captured_queries), len(permission_queries), len(response.json()["results"])
 
-    def test_api_responses_never_fall_back_to_a_fresh_checker(self):
-        """A serializer that forgets to pass the request's checker goes back to one lookup per object."""
+    def test_api_responses_pass_the_request_checker(self):
+        """Every permission helper requires the request's checker, so a serializer that omits it fails with a 500."""
         urls = [url.format(self.large.pk) for url, _ in self.ENDPOINTS.values()]
         urls += ["/api/v2/projects/", f"/api/v2/taxa/lists/?project_id={self.large.pk}"]
         urls.append(f"/api/v2/occurrences/{Occurrence.objects.filter(project=self.large).first().pk}/")
         for user in (self.member, self.superuser, None):
             self.client.force_authenticate(user)
             for url in urls:
-                with self.subTest(url=url, user=user), mock.patch(
-                    "ami.base.models.fallback_permission_checker", side_effect=AssertionError("no request checker")
-                ), mock.patch(
-                    "ami.base.permissions.fallback_permission_checker",
-                    side_effect=AssertionError("no request checker"),
-                ):
+                with self.subTest(url=url, user=user):
                     self.assertEqual(self.client.get(url).status_code, 200)
 
     def test_list_endpoints_do_not_look_up_permissions_per_row(self):

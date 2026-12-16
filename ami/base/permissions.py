@@ -8,7 +8,6 @@ from django.db import transaction
 from guardian.core import ObjectPermissionChecker
 from rest_framework import permissions
 
-from ami.base.models import fallback_permission_checker
 from ami.main.models import BaseModel
 
 logger = logging.getLogger(__name__)
@@ -131,7 +130,7 @@ def add_object_level_permissions(
     user: AbstractBaseUser | AnonymousUser,
     instance: BaseModel,
     response_data: dict,
-    checker: ObjectPermissionChecker | None = None,
+    checker: ObjectPermissionChecker,
 ) -> dict:
     """
     Adds object-level permissions to the response data for a given user and instance.
@@ -173,9 +172,7 @@ def add_collection_level_permissions(
     return response_data
 
 
-def add_m2m_object_permissions(
-    user, instance, project, response_data: dict, checker: ObjectPermissionChecker | None = None
-) -> dict:
+def add_m2m_object_permissions(user, instance, project, response_data: dict, checker: ObjectPermissionChecker) -> dict:
     """
     Add object-level permissions for models with an M2M relationship to Project.
 
@@ -219,7 +216,7 @@ def add_m2m_object_permissions(
         perms.update(["update", "delete"])
     else:
         model_name = instance._meta.model_name
-        all_perms = (checker or fallback_permission_checker(user)).get_perms(project)
+        all_perms = checker.get_perms(project)
         for perm in all_perms:
             if perm.endswith(f"_{model_name}"):
                 action = perm.split("_", 1)[0]

@@ -263,7 +263,7 @@ class UserProjectMembership(BaseModel):
             return True
         return super().check_permission(user, action)
 
-    def get_user_object_permissions(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
+    def get_user_object_permissions(self, user, checker: ObjectPermissionChecker) -> list[str]:
         # Return delete permission if user is the same as the membership user
         user_permissions = super().get_user_object_permissions(user, checker)
         if user.is_authenticated and user.pk == self.user_id:
@@ -1915,7 +1915,7 @@ class SourceImage(BaseModel):
         if action in ["star", "unstar"]:
             return user.has_perm(Project.Permissions.STAR_SOURCE_IMAGE, project)
 
-    def get_custom_user_permissions(self, user, checker: ObjectPermissionChecker | None = None) -> list[str]:
+    def get_custom_user_permissions(self, user, checker: ObjectPermissionChecker) -> list[str]:
         custom_perms = set()
         perms = self.get_user_project_perms(user, checker)
         for perm in perms:

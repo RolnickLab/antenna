@@ -11,6 +11,7 @@ from django.db import connection, models
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from guardian.core import ObjectPermissionChecker
 from guardian.shortcuts import assign_perm, get_perms, remove_perm
 from PIL import Image
 from rest_framework import status
@@ -5388,7 +5389,9 @@ class TaxaListPermissionScopingTestCase(TestCase):
         instance = TaxaList.objects.filter(pk=outside_list.pk).prefetch_related("projects").get()
         self.assertIn("projects", instance._prefetched_objects_cache)
 
-        data = add_m2m_object_permissions(self.member, instance, self.project, {})
+        data = add_m2m_object_permissions(
+            self.member, instance, self.project, {}, checker=ObjectPermissionChecker(self.member)
+        )
         self.assertNotIn("update", data["user_permissions"])
         self.assertNotIn("delete", data["user_permissions"])
 
@@ -5400,7 +5403,9 @@ class TaxaListPermissionScopingTestCase(TestCase):
         member_list.projects.add(self.project)
 
         instance = TaxaList.objects.filter(pk=member_list.pk).prefetch_related("projects").get()
-        data = add_m2m_object_permissions(self.member, instance, self.project, {})
+        data = add_m2m_object_permissions(
+            self.member, instance, self.project, {}, checker=ObjectPermissionChecker(self.member)
+        )
         self.assertIn("update", data["user_permissions"])
         self.assertIn("delete", data["user_permissions"])
 
