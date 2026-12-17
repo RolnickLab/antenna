@@ -166,7 +166,8 @@ class BaseModel(models.Model):
 
         Reads the foreign key column on the last step of the project accessor, so a
         permission lookup that only needs the id does not fetch the project row.
-        Returns None in the same cases as get_project().
+        Returns None when the model has no single project (no project accessor, or a
+        many-to-many relation to projects), or when a foreign key on the path is empty.
         """
         from ami.main.models import Project
 
@@ -182,8 +183,8 @@ class BaseModel(models.Model):
         """
         Return the user's permission codenames on this instance's project, or [] without one.
 
-        `checker` is the checker shared across the request (see
-        ami.base.permissions.get_permission_checker), so each project resolves once per request
+        `checker` is the request's permission checker, from `get_permission_checker(request)`.
+        It caches each project's permissions, so a response looks them up once per project
         instead of once per row. See #1430.
         """
         from ami.main.models import Project
