@@ -134,7 +134,7 @@ class BaseModel(models.Model):
 
     def _follow_project_accessor(self, include_last: bool):
         """
-        Walk the project accessor from this instance, shared by get_project and get_project_pk.
+        Walk the project accessor from this instance, one related object at a time.
 
         Returns (object reached, last accessor part), or None when there is no single project.
         With include_last=False the walk stops before the last part, on the object that holds the
