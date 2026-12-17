@@ -44,43 +44,55 @@ def filter_permissions(permissions, model_name):
     return filtered_permissions
 
 
-class _RequestPermissions:
-    """The permission answers one request has looked up, for one user, valid while nothing changed."""
+class PermissionsVersion:
+    """
+    A version number for permissions, so cached permission answers can tell they are out of date.
 
-    def __init__(self, user, generation: int):
+    A cache records `current()` when it is filled, and is out of date once `changed_since()` is true.
+    The number is held in memory and is not shared between processes.
+    """
+
+    def __init__(self) -> None:
+        self._value = 0
+
+    def current(self) -> int:
+        return self._value
+
+    def bump(self) -> None:
+        self._value += 1
+
+    def changed_since(self, seen: int) -> bool:
+        return self._value != seen
+
+
+permissions_version = PermissionsVersion()
+
+
+class _RequestPermissions:
+    """The permission answers one request has looked up, for one user, at one permissions version."""
+
+    def __init__(self, user, version: int):
         self.user = user
-        self.generation = generation
+        self.version = version
         self.checker = ObjectPermissionChecker(user)
         self.roles: dict[tuple[type, int], bool] = {}
 
 
-# Bumped whenever a role or an object permission changes in this process (see ami/users/signals.py).
-# A request's cached answers are dropped when the number moves, so a role granted earlier in the same
-# request is visible to every later lookup. A change and the lookup after it always run in one process, so
-# other processes need no signal; a bump only makes concurrent requests here look up again.
-_permissions_generation = 0
-
-
-def _bump_permissions_generation() -> None:
-    global _permissions_generation
-    _permissions_generation += 1
-
-
 def mark_permissions_changed() -> None:
-    """Drop the permission answers that requests in this process have cached so far.
+    """Make every permission answer cached in this process out of date.
 
     Bumps now, for reads later in the same transaction, and again on commit: a concurrent request
     that read the old rows before the commit would otherwise keep them under the new number.
     """
-    _bump_permissions_generation()
-    transaction.on_commit(_bump_permissions_generation)
+    permissions_version.bump()
+    transaction.on_commit(permissions_version.bump)
 
 
 def _request_permissions(request) -> _RequestPermissions:
     cached: _RequestPermissions | None = getattr(request, "_ami_permissions", None)
     user = request.user
-    if cached is None or cached.user is not user or cached.generation != _permissions_generation:
-        cached = _RequestPermissions(user, _permissions_generation)
+    if cached is None or cached.user is not user or permissions_version.changed_since(cached.version):
+        cached = _RequestPermissions(user, permissions_version.current())
         request._ami_permissions = cached
     return cached
 

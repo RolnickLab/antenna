@@ -244,13 +244,13 @@ class PermissionCheckerScopeTests(TestCase):
         """A request that read the old rows while the change was uncommitted must not keep them."""
         from ami.base import permissions
 
-        before = permissions._permissions_generation
+        before = permissions.permissions_version.current()
         with self.captureOnCommitCallbacks(execute=False) as callbacks:
             permissions.mark_permissions_changed()
-        self.assertEqual(permissions._permissions_generation, before + 1)
+        self.assertEqual(permissions.permissions_version.current(), before + 1)
         for callback in callbacks:
             callback()
-        self.assertEqual(permissions._permissions_generation, before + 2)
+        self.assertEqual(permissions.permissions_version.current(), before + 2)
 
     def test_minimal_nested_references_need_no_queries(self):
         """A minimal nested reference is a placeholder built from an id, so it has no project to look up."""
