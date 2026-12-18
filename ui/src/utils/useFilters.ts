@@ -1,5 +1,7 @@
-import { isBefore, isValid } from 'date-fns'
+import { isAfter, isValid } from 'date-fns'
+import { useMemo } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
+import { buildCarryOverFilters } from './buildCarryOverFilters'
 import { APP_ROUTES } from './constants'
 import { STRING, translate } from './language'
 import { SEARCH_PARAM_KEY_PAGE } from './usePagination'
@@ -20,6 +22,37 @@ interface FilterConfig {
   ) => string | undefined
 }
 
+// A filter with an error is left out of the request, so a reversed range marks both
+// dates: a request with only one of them would show the wrong records.
+const validateDateRange =
+  (field: 'date_start' | 'date_end'): FilterConfig['validate'] =>
+  (value, filters) => {
+    if (!value) {
+      return undefined
+    }
+
+    if (!isValid(new Date(value))) {
+      return translate(STRING.MESSAGE_DATE_NOT_VALID)
+    }
+
+    const valueOf = (other: string) =>
+      other === field
+        ? value
+        : filters?.find((filter) => filter.field === other)?.value
+    const dateStart = valueOf('date_start')
+    const dateEnd = valueOf('date_end')
+
+    if (
+      dateStart &&
+      dateEnd &&
+      isAfter(new Date(dateStart), new Date(dateEnd))
+    ) {
+      return translate(STRING.MESSAGE_DATE_RANGE_REVERSED)
+    }
+
+    return undefined
+  }
+
 export const AVAILABLE_FILTERS = (projectId: string): FilterConfig[] => [
   {
     label: 'Include algorithm',
@@ -29,6 +62,17 @@ export const AVAILABLE_FILTERS = (projectId: string): FilterConfig[] => [
       link: {
         text: translate(STRING.NAV_ITEM_ALGORITHMS),
         to: APP_ROUTES.ALGORITHMS({ projectId }),
+      },
+    },
+  },
+  {
+    label: translate(STRING.FIELD_LABEL_JOB),
+    field: 'job',
+    tooltip: {
+      text: translate(STRING.TOOLTIP_JOB_FILTER),
+      link: {
+        text: translate(STRING.NAV_ITEM_JOBS),
+        to: APP_ROUTES.JOBS({ projectId }),
       },
     },
   },
@@ -77,42 +121,22 @@ export const AVAILABLE_FILTERS = (projectId: string): FilterConfig[] => [
     },
   },
   {
-    label: 'End date',
-    field: 'date_end',
-    validate: (value) => {
-      if (!value) {
-        return undefined
-      }
-
-      if (!isValid(new Date(value))) {
-        return 'Date is not valid'
-      }
-
-      return undefined
-    },
+    label: translate(STRING.FIELD_LABEL_DEVICE),
+    field: 'deployment__device',
   },
   {
-    label: 'Start date',
+    label: translate(STRING.FIELD_LABEL_SITE),
+    field: 'deployment__research_site',
+  },
+  {
+    label: translate(STRING.FIELD_LABEL_END_DATE),
+    field: 'date_end',
+    validate: validateDateRange('date_end'),
+  },
+  {
+    label: translate(STRING.FIELD_LABEL_START_DATE),
     field: 'date_start',
-    validate: (value, filters) => {
-      if (!value) {
-        return undefined
-      }
-
-      if (!isValid(new Date(value))) {
-        return 'Date is not valid'
-      }
-
-      const dateEnd = filters?.find(
-        (filter) => filter.field === 'date_end'
-      )?.value
-
-      if (dateEnd && !isBefore(new Date(value), new Date(dateEnd))) {
-        return 'Start date must be before end date'
-      }
-
-      return undefined
-    },
+    validate: validateDateRange('date_start'),
   },
   {
     label: translate(STRING.FIELD_LABEL_CAPTURE),
@@ -274,4 +298,17 @@ export const useFilters = (defaultFilters?: { [field: string]: string }) => {
     clearFilter,
     filters,
   }
+}
+
+// Hook form of buildCarryOverFilters: pass the destination's carry contract (e.g.
+// FILTERS_TO_OCCURRENCES). Reads the active filters of the current view, so any link into
+// that destination — from any source view — carries a consistent set.
+export const useCarryOverFilters = (
+  fields: string[]
+): Record<string, string> => {
+  const { filters } = useFilters()
+  return useMemo(
+    () => buildCarryOverFilters(filters, fields),
+    [filters, fields]
+  )
 }

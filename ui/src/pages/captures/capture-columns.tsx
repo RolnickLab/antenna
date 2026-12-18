@@ -39,7 +39,7 @@ export const columns = ({
 
       return (
         <ImageTableCell
-          images={[{ src: item.src }]}
+          images={[{ src: item.thumbnailSmall }]}
           theme={ImageCellTheme.Light}
           to={detailsRoute}
         />
@@ -102,6 +102,20 @@ export const columns = ({
         </Link>
       )
     },
+  },
+  {
+    id: 'device',
+    name: translate(STRING.FIELD_LABEL_DEVICE),
+    tooltip: translate(STRING.TOOLTIP_DEVICE),
+    renderCell: (item: Capture) => <BasicTableCell value={item.deviceLabel} />,
+  },
+  {
+    id: 'research-site',
+    name: translate(STRING.FIELD_LABEL_SITE),
+    tooltip: translate(STRING.TOOLTIP_SITE),
+    renderCell: (item: Capture) => (
+      <BasicTableCell value={item.researchSiteLabel} />
+    ),
   },
   {
     id: 'session',

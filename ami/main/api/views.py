@@ -2,15 +2,17 @@ import datetime
 import logging
 from statistics import mode
 
+from django.conf import settings
 from django.contrib.postgres.search import TrigramSimilarity
 from django.core import exceptions
+from django.core.files.storage import default_storage
 from django.db import models
-from django.db.models import OuterRef, Prefetch, Q, Subquery
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.db.models.query import QuerySet
 from django.forms import BooleanField, CharField, IntegerField
-from django.shortcuts import get_object_or_404
+from django.shortcuts import get_object_or_404, redirect
 from django.utils import timezone
-from django_filters.rest_framework import DjangoFilterBackend
+from django_filters.rest_framework import DjangoFilterBackend, FilterSet
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import exceptions as api_exceptions
@@ -23,21 +25,26 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ami.base.filters import NullsLastOrderingFilter, ThresholdFilter
+from ami.base.filters import DateRangeFilter, NullsLastOrderingFilter, RelatedIdFilter, ThresholdFilter
 from ami.base.metadata import ResponseSchemaMetadata
 from ami.base.models import BaseQuerySet
 from ami.base.pagination import LimitOffsetPaginationWithPermissions
 from ami.base.permissions import IsActiveStaffOrReadOnly, IsProjectMemberOrReadOnly, ObjectPermission
-from ami.base.serializers import FilterParamsSerializer, SingleParamSerializer
+from ami.base.serializers import DateRangeFilterSerializer, SingleParamSerializer
 from ami.base.views import ProjectMixin
+from ami.main.api.occurrence_history.serializers import OCCURRENCE_HISTORY_ENTRY_SCHEMA, serialize_history
+from ami.main.api.occurrence_history.timeline import occurrence_timeline
 from ami.main.api.schemas import limit_doc_param, project_id_doc_param
 from ami.main.api.serializers import TagSerializer
-from ami.main.models_future.occurrence import model_agreement_for_project, top_identifiers_for_project
+from ami.main.models_future.identifications import create_identifications_batch, resolve_occurrences
+from ami.main.models_future.occurrences import model_agreement_for_project, top_identifiers_for_project
+from ami.ml.models.algorithm import Algorithm
+from ami.ml.serializers import AlgorithmSerializer
+from ami.utils.fields import url_boolean_param
 from ami.utils.requests import get_default_classification_threshold
 from ami.utils.storages import ConnectionTestResult
 
 from ..models import (
-    NULL_DETECTIONS_FILTER,
     Classification,
     Deployment,
     Detection,
@@ -58,9 +65,13 @@ from ..models import (
     Taxon,
     TaxonRank,
     User,
+    add_taxa_counts,
     update_detection_counts,
+    verified_taxon_counts,
 )
 from .serializers import (
+    BulkIdentificationRequestSerializer,
+    BulkIdentificationResponseSerializer,
     ClassificationListSerializer,
     ClassificationSerializer,
     ClassificationWithTaxaSerializer,
@@ -68,10 +79,12 @@ from .serializers import (
     DeploymentSerializer,
     DetectionListSerializer,
     DetectionSerializer,
+    DeviceReferenceSerializer,
     DeviceSerializer,
     EventListSerializer,
     EventSerializer,
     EventTimelineSerializer,
+    ExampleOccurrenceSerializer,
     IdentificationSerializer,
     ModelAgreementSerializer,
     OccurrenceListSerializer,
@@ -80,7 +93,9 @@ from .serializers import (
     PageSerializer,
     ProjectListSerializer,
     ProjectSerializer,
+    SiteReferenceSerializer,
     SiteSerializer,
+    SourceImageCollectionNestedSerializer,
     SourceImageCollectionSerializer,
     SourceImageListSerializer,
     SourceImageSerializer,
@@ -148,9 +163,21 @@ class ProjectPagination(LimitOffsetPaginationWithPermissions):
     default_limit = 40
 
     def get_count(self, queryset):
-        # The recent-activity orderings annotate correlated subqueries onto the
-        # queryset. They don't change the row count, so strip them (and ordering)
-        # before counting to keep the pagination COUNT query cheap.
+        # The overview totals and activity dates are correlated subqueries. They don't
+        # change the row count, so strip them (and ordering) before counting to keep the
+        # pagination COUNT query cheap.
+        return super().get_count(queryset.order_by().values("pk"))
+
+
+class TaxonPagination(LimitOffsetPaginationWithPermissions):
+    def get_count(self, queryset):
+        # The taxa list annotates several correlated subqueries (occurrence counts /
+        # scores, and — under ?with_example_occurrences — the example / best-scoring /
+        # last-detected occurrence ids). They don't change the row count, and because
+        # TagInverseFilter always applies ``.distinct()``, they would otherwise be pulled
+        # into the COUNT subquery and evaluated for every taxon in the project, not just
+        # the page. Strip annotations (and ordering) before counting to keep the COUNT
+        # cheap. See docs/claude/reference/hierarchical-rollup-query-performance.md.
         return super().get_count(queryset.order_by().values("pk"))
 
 
@@ -163,16 +190,13 @@ class ProjectViewSet(DefaultViewSet, ProjectMixin):
     serializer_class = ProjectSerializer
     pagination_class = ProjectPagination
     permission_classes = [ObjectPermission]
+    search_fields = ["name", "description"]
     ordering_fields = [
         "name",
         "created_at",
         "updated_at",
-        # The three below are not Project fields; get_queryset annotates them on
-        # demand (see below). last_capture_timestamp mirrors the DeploymentViewSet
-        # ordering of the same name, but is a per-project rollup of capture times.
-        "last_capture_timestamp",
-        "last_occurrence_updated_at",
-        "last_job_updated_at",
+        *ProjectQuerySet.OVERVIEW_COUNT_FIELDS,
+        *ProjectQuerySet.RECENT_ACTIVITY_FIELDS,
     ]
 
     def get_queryset(self):
@@ -186,38 +210,25 @@ class ProjectViewSet(DefaultViewSet, ProjectMixin):
             if user:
                 qs = qs.filter_by_user(user)
 
-        # Annotate "recent activity" fields only when sorting by them, so the
-        # default list stays cheap. Each is a correlated subquery returning one
-        # row via a covering index, and only one is ever added per request.
+        if self.action == "list":
+            qs = qs.with_recent_activity()
+        # The totals feed the projects table, so they are added only when the table asks for them
+        # with ?with_counts, or when the list is sorted by one of them.
         ordering = {field.lstrip("-") for field in self.request.query_params.get("ordering", "").split(",") if field}
-        if "last_capture_timestamp" in ordering:
-            # Live max capture time per project (Index Only Scan on
-            # main_source_proj_ts_desc_idx); kept live rather than reading the
-            # denormalized Deployment field so the sort never lags ingestion.
-            # timestamp is nullable, and DESC sorts NULLs first, so exclude them
-            # explicitly — otherwise a single undated capture masks the real max.
-            qs = qs.annotate(
-                last_capture_timestamp=Subquery(
-                    SourceImage.objects.filter(project=OuterRef("pk"), timestamp__isnull=False)
-                    .order_by("-timestamp")
-                    .values("timestamp")[:1]
-                )
-            )
-        if "last_occurrence_updated_at" in ordering:
-            qs = qs.annotate(
-                last_occurrence_updated_at=Subquery(
-                    Occurrence.objects.filter(project=OuterRef("pk")).order_by("-updated_at").values("updated_at")[:1]
-                )
-            )
-        if "last_job_updated_at" in ordering:
-            from ami.jobs.models import Job
-
-            qs = qs.annotate(
-                last_job_updated_at=Subquery(
-                    Job.objects.filter(project=OuterRef("pk")).order_by("-updated_at").values("updated_at")[:1]
-                )
-            )
+        if self.action == "list" and (
+            url_boolean_param(self.request, "with_counts") or ordering & set(ProjectQuerySet.OVERVIEW_COUNT_FIELDS)
+        ):
+            # The annotated deployments_count replaces counting prefetched deployments, so skip the prefetch.
+            qs = qs.prefetch_related(None).with_overview_counts(self.request.user)
+        if self.action == "list" and url_boolean_param(self.request, "with_location"):
+            qs = qs.with_location()
         return qs
+
+    def paginate_queryset(self, queryset):
+        page = super().paginate_queryset(queryset)
+        if page is not None and self.action == "list" and url_boolean_param(self.request, "with_counts"):
+            add_taxa_counts(page)
+        return page
 
     def get_serializer_class(self):
         """
@@ -340,24 +351,86 @@ class DeploymentViewSet(DefaultViewSet, ProjectMixin):
         """
         Queue a task to sync data from the deployment's data source.
         """
+        from ami.jobs.models import DataStorageSyncJob
+
         deployment: Deployment = self.get_object()
         if deployment and deployment.data_source:
-            # queued_task = tasks.sync_source_images.delay(deployment.pk)
-            from ami.jobs.models import DataStorageSyncJob, Job
-
-            job = Job.objects.create(
-                name=f"Sync captures for deployment {deployment.pk}",
-                deployment=deployment,
-                project=deployment.project,
-                job_type_key=DataStorageSyncJob.key,
+            job = DataStorageSyncJob.enqueue_for(deployment)
+            logger.info(
+                f"Syncing captures for deployment {deployment.pk} from {deployment.data_source_uri} in background."
             )
-            job.enqueue()
-            msg = f"Syncing captures for deployment {deployment.pk} from {deployment.data_source_uri} in background."
-            logger.info(msg)
-            assert deployment.project
-            return Response({"job_id": job.pk, "project_id": deployment.project.pk})
+            return Response({"job_id": job.pk, "project_id": deployment.project_id})
         else:
             raise api_exceptions.ValidationError(detail="Deployment must have a data source to sync captures from")
+
+    @action(detail=False, methods=["post"], name="sync-all", url_path="sync-all")
+    def sync_all(self, request) -> Response:
+        """
+        Queue a sync job for every station in the project that has a storage source.
+
+        Enqueues one ``DataStorageSyncJob`` per connected station (separate jobs,
+        not one consolidated job), matching the per-row ``sync`` action and the
+        admin bulk action. Requires the ``project_id`` query parameter and the
+        sync permission on the project.
+        """
+        project = self.get_active_project()
+        if not project:
+            raise api_exceptions.ValidationError(detail="A project_id is required to sync all stations.")
+
+        # ObjectPermission.has_permission() is a no-op and has_object_permission()
+        # only runs for detail actions (via get_object()), so a detail=False action
+        # must check permissions itself. Probe the same sync permission the per-row
+        # action enforces, resolved against the project.
+        if not Deployment(project=project).check_permission(request.user, "sync"):
+            raise api_exceptions.PermissionDenied(
+                detail="You do not have permission to sync stations in this project."
+            )
+
+        from ami.jobs.models import DataStorageSyncJob
+
+        deployments = self.get_queryset().filter(data_source__isnull=False)
+        job_ids = [DataStorageSyncJob.enqueue_for(deployment).pk for deployment in deployments]
+        logger.info(f"Queued {len(job_ids)} DataStorageSyncJob(s) for project {project.pk}: {job_ids}")
+        return Response({"job_ids": job_ids, "queued": len(job_ids), "project_id": project.pk})
+
+    @action(detail=True, methods=["post"], name="regroup-sessions", url_path="regroup-sessions")
+    def regroup_sessions(self, _request, pk=None) -> Response:
+        """
+        Queue a ``RegroupEventsJob`` to regroup the deployment's source images into sessions.
+
+        Uses the project's ``session_time_gap_seconds`` setting to determine
+        the maximum gap between consecutive images before a new session is started.
+
+        (Sessions are stored as ``Event`` records internally.)
+        """
+        from ami.jobs.models import Job, RegroupEventsJob
+
+        deployment: Deployment = self.get_object()
+        if deployment.project_id is None:
+            # Schema allows it (project FK is nullable) but every Job carries a
+            # project and the regroup uses project.session_time_gap_seconds, so
+            # a project-less deployment can't run this endpoint.
+            raise api_exceptions.ValidationError(
+                detail={"deployment": "Deployment has no project; cannot enqueue regroup."}
+            )
+
+        job = Job.objects.create(
+            name=f"Regroup sessions for deployment {deployment.pk}",
+            deployment=deployment,
+            project=deployment.project,
+            job_type_key=RegroupEventsJob.key,
+        )
+        job.enqueue()
+        msg = f"Queued regroup sessions for deployment {deployment.pk} (job {job.pk})"
+        logger.info(msg)
+        return Response(
+            {
+                "job_id": job.pk,
+                "deployment_id": deployment.pk,
+                "project_id": deployment.project.pk,
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
 
     @extend_schema(parameters=[project_id_doc_param])
     def list(self, request, *args, **kwargs):
@@ -371,7 +444,8 @@ class EventViewSet(DefaultViewSet, ProjectMixin):
 
     queryset = Event.objects.all()
     serializer_class = EventSerializer
-    filterset_fields = ["deployment"]
+    filter_backends = DefaultViewSetMixin.filter_backends + [DateRangeFilter.create("start")]
+    filterset_fields = ["deployment", "deployment__device", "deployment__research_site"]
     ordering_fields = [
         "created_at",
         "updated_at",
@@ -402,7 +476,7 @@ class EventViewSet(DefaultViewSet, ProjectMixin):
         qs = qs.filter(deployment__isnull=False)
         qs = qs.annotate(
             duration=models.F("end") - models.F("start"),
-        ).select_related("deployment", "project")
+        ).select_related("deployment", "deployment__device", "deployment__research_site", "project")
 
         if self.action == "list":
             num_example_captures = 1
@@ -412,7 +486,10 @@ class EventViewSet(DefaultViewSet, ProjectMixin):
                     queryset=SourceImage.objects.order_by("-size").select_related(
                         "deployment",
                         "deployment__data_source",
-                    )[:num_example_captures],
+                        "project",  # nested thumbnail serializer reads project.thumbnails_enabled
+                    )
+                    # Required by SourceImage.thumbnail_urls in the nested serializer.
+                    .with_thumbnails()[:num_example_captures],
                     to_attr="example_captures",
                 )
             )
@@ -541,9 +618,12 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
     queryset = SourceImage.objects.all()
 
     serializer_class = SourceImageSerializer
+    filter_backends = DefaultViewSetMixin.filter_backends + [DateRangeFilter.create("timestamp")]
     filterset_fields = [
         "event",
         "deployment",
+        "deployment__device",
+        "deployment__research_site",
         "deployment__project",
         "collections",
         "project",
@@ -591,11 +671,18 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
             self.require_project = True
         project = self.get_active_project()
 
-        queryset = queryset.select_related(
-            "event",
-            "deployment",
-            "deployment__data_source",
-        ).order_by("timestamp")
+        queryset = (
+            queryset.select_related(
+                "event",
+                "deployment",
+                "deployment__data_source",
+                "deployment__device",
+                "deployment__research_site",
+                "project",  # SourceImageThumbnailSerializer reads project.thumbnails_enabled per row
+            )
+            # with_thumbnails prefetches the rows SourceImage.thumbnail_urls needs for warm storage URLs.
+            .with_thumbnails().order_by("timestamp")
+        )
 
         if self.action == "list":
             # It's cumbersome to override the default list view, so customize the queryset here
@@ -662,9 +749,7 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
         if has_detections is not None:
             has_detections = BooleanField(required=False).clean(has_detections)
             queryset = queryset.annotate(
-                has_detections=models.Exists(
-                    Detection.objects.filter(source_image=models.OuterRef("pk")).exclude(NULL_DETECTIONS_FILTER)
-                ),
+                has_detections=models.Exists(Detection.objects.valid().filter(source_image=models.OuterRef("pk"))),
             ).filter(has_detections=has_detections)
         return queryset
 
@@ -714,7 +799,7 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
         score = get_default_classification_threshold(project, self.request)
 
         prefetch_queryset = (
-            Detection.objects.exclude(NULL_DETECTIONS_FILTER)
+            Detection.objects.valid()
             .annotate(
                 determination_score=models.Max("occurrence__detections__classifications__score"),
                 # Store whether this occurrence should be included based on default filters
@@ -812,18 +897,64 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
             raise api_exceptions.ValidationError(detail="Source image must be associated with a project")
 
 
+class SourceImageThumbnailViewSet(DefaultReadOnlyViewSet, ProjectMixin):
+    """
+    Endpoint for capture thumbnails
+    """
+
+    queryset = SourceImage.objects.all()
+
+    permission_classes = [ObjectPermission]
+
+    def list(self, request):
+        # Only ``/captures/thumbnails/<pk>/?label=...`` is defined; listing has no
+        # meaning here (which capture's thumbnails?), so 405 rather than a fake 404.
+        raise api_exceptions.MethodNotAllowed(
+            method="GET", detail="Listing thumbnails is not supported; request a single capture's thumbnail by pk."
+        )
+
+    def retrieve(self, request, pk=None):
+        _sizes = settings.THUMBNAILS["SIZES"]
+        if not _sizes:
+            # Empty THUMBNAILS['SIZES'] is a misconfiguration — clear API error, not a 500.
+            raise api_exceptions.NotFound(detail="No thumbnail sizes are configured (settings.THUMBNAILS['SIZES']).")
+
+        label = self.request.query_params.get("label") or next(iter(_sizes))
+        size = _sizes.get(label, None)
+        if size is None:
+            raise api_exceptions.ValidationError(
+                detail=f"Invalid thumbnail size label provided: {label} not in {', '.join(_sizes.keys())}"
+            )
+        obj: SourceImage = self.get_object()
+        try:
+            thumb = obj.find_or_generate_thumbnail_for_label(label)
+        except exceptions.ObjectDoesNotExist as e:
+            raise api_exceptions.NotFound(detail=f"{e}")
+        response = redirect(default_storage.url(thumb.path))
+        # Redirects aren't browser-cached by default. max-age stays well below the
+        # presigned-URL lifetime (AWS_QUERYSTRING_EXPIRE default 3600s) so a cached
+        # redirect never points at an expired signature.
+        response["Cache-Control"] = "private, max-age=300"
+        return response
+
+
+class ChoicesPagination(LimitOffsetPaginationWithPermissions):
+    """Sends a dropdown's choices in one response. Used by every ``choices`` action.
+
+    Dropdowns cannot page, so the limit is set here rather than by each caller. It is
+    capped as well as defaulted, so no caller can ask for a larger one.
+    """
+
+    default_limit = 100
+    max_limit = 100
+
+
 class SourceImageCollectionViewSet(DefaultViewSet, ProjectMixin):
     """
     Endpoint for viewing capture sets or samples of captures.
     """
 
-    queryset = (
-        SourceImageCollection.objects.all()
-        .with_source_images_count()  # type: ignore
-        .with_source_images_with_detections_count()
-        .with_source_images_processed_count()
-        .prefetch_related("jobs")
-    )
+    queryset = SourceImageCollection.objects.all().prefetch_related("jobs")
     serializer_class = SourceImageCollectionSerializer
     permission_classes = [
         ObjectPermission,
@@ -840,17 +971,32 @@ class SourceImageCollectionViewSet(DefaultViewSet, ProjectMixin):
         "source_images_processed_count",
         "occurrences_count",
     ]
+    # Recently updated first, so a caller reading one page gets the sets a user is most
+    # likely to want. Without a default the row order is whatever Postgres returns, which
+    # also makes pages unstable.
+    ordering = ["-updated_at"]
 
     def get_queryset(self) -> QuerySet:
         query_set: QuerySet = super().get_queryset()
         with_counts_default = False
-        # If with_counts is explicitly requested, require project
-        if "with_counts" in self.request.query_params:
+        # If with_counts is explicitly requested, require project.
+        # Picker choices are always scoped to one project.
+        if "with_counts" in self.request.query_params or self.action == "choices":
             self.require_project = True
         project = self.get_active_project()
 
         if project:
             query_set = query_set.filter(project=project)
+
+        if self.action == "choices":
+            # Choices are names, so skip the counts and the jobs each set has run.
+            return query_set.prefetch_related(None)
+
+        query_set = (
+            query_set.with_source_images_count()  # type: ignore
+            .with_source_images_with_detections_count()
+            .with_source_images_processed_count()
+        )
 
         if self.action == "retrieve":
             # For detail view, include counts by default
@@ -869,6 +1015,27 @@ class SourceImageCollectionViewSet(DefaultViewSet, ProjectMixin):
             )
 
         return query_set
+
+    @extend_schema(
+        parameters=[project_id_doc_param],
+        responses=SourceImageCollectionNestedSerializer(many=True),
+    )
+    @action(detail=False, methods=["get"], name="choices")
+    def choices(self, request: Request) -> Response:
+        """Choices for capture set filters and pickers.
+
+        Returns only what those consumers need to name a capture set, most recently
+        updated first, and enough of them that a dropdown never has to page. A project
+        with more capture sets than the cap needs the search field in #1380.
+        ``JobViewSet.choices`` (ami/jobs/views.py) follows the same pattern.
+        """
+        # Sorting by a count would fail here, since the counts are never annotated.
+        self.ordering_fields = ["id", "created_at", "updated_at", "name", "method"]
+        queryset = self.filter_queryset(self.get_queryset())
+        paginator = ChoicesPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = SourceImageCollectionNestedSerializer(page, many=True, context=self.get_serializer_context())
+        return paginator.get_paginated_response(serializer.data)
 
     @action(detail=True, methods=["post"], name="populate")
     def populate(self, request, pk=None):
@@ -1007,15 +1174,25 @@ class SourceImageUploadViewSet(DefaultViewSet, ProjectMixin):
         obj.save()
 
 
+class DetectionFilterSet(FilterSet):
+    """Declared so the browsable API form does not enumerate the source image table."""
+
+    source_image = RelatedIdFilter()
+
+    class Meta:
+        model = Detection
+        fields = ["source_image", "detection_algorithm", "source_image__project"]
+
+
 class DetectionViewSet(DefaultViewSet, ProjectMixin):
     """
     API endpoint that allows detections to be viewed or edited.
     """
 
     require_project_for_list = True  # Unfiltered list scans are too expensive on this table
-    queryset = Detection.objects.exclude(NULL_DETECTIONS_FILTER).select_related("source_image", "detection_algorithm")
+    queryset = Detection.objects.valid().select_related("source_image", "detection_algorithm")
     serializer_class = DetectionSerializer
-    filterset_fields = ["source_image", "detection_algorithm", "source_image__project"]
+    filterset_class = DetectionFilterSet
     ordering_fields = ["created_at", "updated_at", "detection_score", "timestamp"]
 
     def get_serializer_class(self):
@@ -1027,10 +1204,17 @@ class DetectionViewSet(DefaultViewSet, ProjectMixin):
         else:
             return DetectionSerializer
 
+    def get_queryset(self) -> QuerySet:
+        qs = super().get_queryset()
+        # Resolving the project here also enforces the list-action project_id
+        # requirement before pagination runs its COUNT over the full table.
+        project = self.get_active_project()
+        if project:
+            qs = qs.filter(source_image__project=project)
+        return qs
+
     @extend_schema(parameters=[project_id_doc_param])
     def list(self, request, *args, **kwargs):
-        # Force project_id validation before pagination triggers a full-table COUNT.
-        self.get_active_project()
         return super().list(request, *args, **kwargs)
 
 
@@ -1112,11 +1296,15 @@ class OccurrenceCollectionFilter(filters.BaseFilterBackend):
 
 class OccurrenceAlgorithmFilter(filters.BaseFilterBackend):
     """
-    Filter occurrences by the detection algorithm that detected them.
+    Filter occurrences by any algorithm that produced a result on them.
 
-    Accepts a list of algorithm ids to filter by or exclude by.
+    Matches an occurrence when one of its detections was made by the given
+    algorithm (detectors) or one of its classifications came from it
+    (classifiers and post-processing algorithms), so every algorithm listed
+    by ``Algorithm.objects.used_in_project()`` can be filtered here.
 
-    This filter can be both inclusive and exclusive.
+    Accepts a list of algorithm ids to filter by (``algorithm``) or exclude
+    by (``not_algorithm``). Both are supported and may be combined.
     """
 
     query_param = "algorithm"
@@ -1127,9 +1315,9 @@ class OccurrenceAlgorithmFilter(filters.BaseFilterBackend):
         algorithm_ids_exclusive = request.query_params.getlist(self.query_param_exclusive)
 
         if algorithm_ids:
-            queryset = queryset.filter(detections__classifications__algorithm__in=algorithm_ids)
+            queryset = queryset.processed_by_algorithm(algorithm_ids)
         if algorithm_ids_exclusive:
-            queryset = queryset.exclude(detections__classifications__algorithm__in=algorithm_ids_exclusive)
+            queryset = queryset.not_processed_by_algorithm(algorithm_ids_exclusive)
 
         return queryset
 
@@ -1171,33 +1359,16 @@ class OccurrenceVerifiedByMeFilter(filters.BaseFilterBackend):
         return queryset
 
 
-class DateRangeFilterSerializer(FilterParamsSerializer):
-    date_start = serializers.DateField(required=False)
-    date_end = serializers.DateField(required=False)
-
-    def validate(self, data):
-        """
-        Additionally validate that the start date is before the end date.
-        """
-        start_date = data.get("date_start")
-        end_date = data.get("date_end")
-        if start_date and end_date and start_date > end_date:
-            raise api_exceptions.ValidationError({"date_start": "Start date must be before end date"})
-        return data
-
-
 class OccurrenceDateFilter(filters.BaseFilterBackend):
     """
     Filter occurrences within a date range that their detections were observed.
     """
 
     def filter_queryset(self, request, queryset, view):
-        # Validate and clean the query params. They should be in ISO format.
-        cleaned_data = DateRangeFilterSerializer(data=request.query_params).clean()
-
-        # Access the validated dates
-        start_date = cleaned_data.get("date_start")
-        end_date = cleaned_data.get("date_end")
+        serializer = DateRangeFilterSerializer(data=request.query_params)
+        serializer.is_valid(raise_exception=True)
+        start_date = serializer.validated_data.get("date_start")
+        end_date = serializer.validated_data.get("date_end")
 
         if start_date:
             queryset = queryset.filter(detections__timestamp__date__gte=start_date)
@@ -1257,10 +1428,29 @@ class OccurrenceTaxaListFilter(filters.BaseFilterBackend):
         return queryset
 
 
+class OccurrenceJobFilter(filters.BaseFilterBackend):
+    """
+    Filter occurrences created or updated by a job.
+    """
+
+    query_param = "job"
+
+    def filter_queryset(self, request, queryset, view):
+        job_id = SingleParamSerializer[int].clean(
+            param_name=self.query_param,
+            field=serializers.IntegerField(required=False, min_value=1),
+            data=request.query_params,
+        )
+        if job_id is None:
+            return queryset
+        return queryset.created_or_updated_by_job(job_id)
+
+
 OCCURRENCE_FILTER_BACKENDS = (
     CustomOccurrenceDeterminationFilter,
     OccurrenceCollectionFilter,
     OccurrenceAlgorithmFilter,
+    OccurrenceJobFilter,
     OccurrenceDateFilter,
     OccurrenceVerified,
     OccurrenceVerifiedByMeFilter,
@@ -1270,9 +1460,24 @@ OCCURRENCE_FILTER_BACKENDS = (
 OCCURRENCE_FILTERSET_FIELDS = (
     "event",
     "deployment",
+    "deployment__device",
+    "deployment__research_site",
     "determination__rank",
     "detections__source_image",
 )
+
+
+class OccurrenceFilterSet(FilterSet):
+    """Shared by the occurrence list and stats viewsets.
+
+    Declared so the browsable API form does not enumerate the source image table.
+    """
+
+    detections__source_image = RelatedIdFilter()
+
+    class Meta:
+        model = Occurrence
+        fields = list(OCCURRENCE_FILTERSET_FIELDS)
 
 
 class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
@@ -1285,7 +1490,7 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
 
     serializer_class = OccurrenceSerializer
     filter_backends = DefaultViewSetMixin.filter_backends + list(OCCURRENCE_FILTER_BACKENDS)
-    filterset_fields = list(OCCURRENCE_FILTERSET_FIELDS)
+    filterset_class = OccurrenceFilterSet
     ordering_fields = [
         "created_at",
         "updated_at",
@@ -1310,11 +1515,17 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
         else:
             return OccurrenceSerializer
 
+    # Actions that read one occurrence's history. They build their own queries and never
+    # serialize the occurrence, and the default filters, which shape lists, do not hide it.
+    HISTORY_ACTIONS = ("history",)
+
     def get_queryset(self) -> QuerySet["Occurrence"]:
         project = self.get_active_project()
         qs = super().get_queryset().valid()  # type: ignore
         if project:
             qs = qs.filter(project=project)
+        if self.action in self.HISTORY_ACTIONS:
+            return qs
         qs = qs.select_related(
             "determination",
             "deployment",
@@ -1352,10 +1563,62 @@ class OccurrenceViewSet(DefaultViewSet, ProjectMixin):
                 required=False,
                 type=OpenApiTypes.INT,
             ),
+            OpenApiParameter(
+                name="job",
+                description="Filter occurrences created or updated by a job.",
+                required=False,
+                type=OpenApiTypes.INT,
+            ),
         ]
     )
     def list(self, request, *args, **kwargs):
         return super().list(request, *args, **kwargs)
+
+    @extend_schema(
+        operation_id="occurrences_history_retrieve",
+        parameters=[project_id_doc_param],
+        filters=False,
+        responses=OCCURRENCE_HISTORY_ENTRY_SCHEMA,
+    )
+    @action(detail=True, methods=["get"], name="history", pagination_class=None, filter_backends=[])
+    def history(self, request: Request, pk=None) -> Response:
+        """Everything that happened to this occurrence, newest first.
+
+        Merges post-processing results with the classifications they created, identifications
+        and predictions into one list. Available to anyone who can open the occurrence, including
+        for an occurrence that the project's default filters hide from lists and the detail view.
+        The list's filters do not apply: the history is for one occurrence, found by its id.
+        """
+        occurrence = self.get_object()
+        entries = occurrence_timeline(occurrence)
+        return Response(serialize_history(entries, {"request": request}))
+
+    @extend_schema(parameters=[project_id_doc_param], responses=AlgorithmSerializer(many=True))
+    @action(detail=False, methods=["get"], name="algorithms")
+    def algorithms(self, request: Request) -> Response:
+        """Choices for the occurrence algorithm filter: every algorithm that produced a result in the project.
+
+        Includes superseded pipeline versions and standalone post-processing algorithms
+        (their output is still filterable), so it differs from the project's algorithm
+        list at ``/ml/algorithms/``, which shows what the project can run — its
+        enabled-pipeline algorithms. Serving choices from what actually ran means the
+        filter never offers a value with zero results.
+        """
+        project = self.get_active_project()
+        if project is None:
+            raise api_exceptions.ValidationError({"project_id": "This parameter is required."})
+        if not Project.objects.visible_for_user(request.user).filter(pk=project.pk).exists():
+            raise NotFound("Project not found.")
+
+        qs = (
+            Algorithm.objects.all()
+            .with_category_count()  # type: ignore[union-attr] # Custom queryset method
+            .used_in_project(project)
+            .order_by("name")
+        )
+        page = self.paginate_queryset(qs)
+        serializer = AlgorithmSerializer(page, many=True, context=self.get_serializer_context())
+        return self.get_paginated_response(serializer.data)
 
 
 class OccurrenceStatsViewSet(viewsets.GenericViewSet, ProjectMixin):
@@ -1391,7 +1654,7 @@ class OccurrenceStatsViewSet(viewsets.GenericViewSet, ProjectMixin):
     # `top_identifiers` doesn't call it, so its behavior is unchanged.
     queryset = Occurrence.objects.none()
     filter_backends = [DjangoFilterBackend, *OCCURRENCE_FILTER_BACKENDS]
-    filterset_fields = list(OCCURRENCE_FILTERSET_FIELDS)
+    filterset_class = OccurrenceFilterSet
 
     @extend_schema(
         parameters=[project_id_doc_param, limit_doc_param],
@@ -1556,6 +1819,24 @@ class TagInverseFilter(filters.BaseFilterBackend):
         return queryset.distinct()
 
 
+class TaxonFilterSet(FilterSet):
+    """Declared so the browsable API form does not enumerate the taxon table."""
+
+    parent = RelatedIdFilter()
+
+    class Meta:
+        model = Taxon
+        fields = [
+            "name",
+            "rank",
+            "parent",
+            "occurrences__event",
+            "occurrences__deployment",
+            "occurrences__project",
+            "projects",
+        ]
+
+
 class TaxonViewSet(DefaultViewSet, ProjectMixin):
     """
     API endpoint that allows taxa to be viewed or edited.
@@ -1563,6 +1844,7 @@ class TaxonViewSet(DefaultViewSet, ProjectMixin):
 
     queryset = Taxon.objects.all().defer("notes")
     serializer_class = TaxonSerializer
+    pagination_class = TaxonPagination
     # ``?collection=`` is handled inside get_taxa_observed (via get_occurrence_filters
     # + TaxonQuerySet.with_observation_counts_aggregated + HAVING). A dedicated
     # filter_backends entry that re-applied the collection filter on the main queryset
@@ -1575,15 +1857,7 @@ class TaxonViewSet(DefaultViewSet, ProjectMixin):
         TaxonTagFilter,
         TagInverseFilter,
     ]
-    filterset_fields = [
-        "name",
-        "rank",
-        "parent",
-        "occurrences__event",
-        "occurrences__deployment",
-        "occurrences__project",
-        "projects",
-    ]
+    filterset_class = TaxonFilterSet
     ordering_fields = [
         "created_at",
         "updated_at",
@@ -1664,6 +1938,8 @@ class TaxonViewSet(DefaultViewSet, ProjectMixin):
         deployment_id = self.request.query_params.get("deployment") or self.request.query_params.get(
             "occurrences__deployment"
         )
+        device_id = self.request.query_params.get("deployment__device")
+        site_id = self.request.query_params.get("deployment__research_site")
         event_id = self.request.query_params.get("event") or self.request.query_params.get("occurrences__event")
         collection_id = self.request.query_params.get("collection")
 
@@ -1674,26 +1950,39 @@ class TaxonViewSet(DefaultViewSet, ProjectMixin):
 
         filters = models.Q(**{field("project"): project, field("event__isnull"): False})
         try:
-            """
-            Ensure that the related objects exist before filtering by them.
-            This may be overkill!
-            """
+            # Each related object must exist and belong to this project, otherwise 404, so an
+            # id from another project is indistinguishable from an unknown one.
             if occurrence_id:
-                Occurrence.objects.get(id=occurrence_id)
-                # This query does not need the same filtering as the others
+                Occurrence.objects.get(id=occurrence_id, project=project)
                 filters &= models.Q(**{field("id"): occurrence_id})
             if deployment_id:
-                Deployment.objects.get(id=deployment_id)
+                Deployment.objects.get(id=deployment_id, project=project)
                 filters &= models.Q(**{field("deployment"): deployment_id})
+            # A device or site counts as the project's when one of its stations uses it, as in
+            # the filter choices: older stations use records owned by no project. See #1561.
+            in_project = models.Q(project=project) | models.Q(deployments__project=project)
+            if device_id:
+                if not Device.objects.filter(in_project, id=device_id).exists():
+                    raise Device.DoesNotExist("Device matching query does not exist.")
+                filters &= models.Q(**{field("deployment__device"): device_id})
+            if site_id:
+                if not Site.objects.filter(in_project, id=site_id).exists():
+                    raise Site.DoesNotExist("Site matching query does not exist.")
+                filters &= models.Q(**{field("deployment__research_site"): site_id})
             if event_id:
-                Event.objects.get(id=event_id)
+                Event.objects.get(id=event_id, project=project)
                 filters &= models.Q(**{field("event"): event_id})
             if collection_id:
-                SourceImageCollection.objects.get(id=collection_id)
+                SourceImageCollection.objects.get(id=collection_id, project=project)
                 filters &= models.Q(**{field("detections__source_image__collections"): collection_id})
         except exceptions.ObjectDoesNotExist as e:
             # Raise a 404 if any of the related objects don't exist
-            raise NotFound(detail=str(e))
+            raise NotFound(detail=str(e)) from e
+        except (ValueError, TypeError) as e:
+            # A non-integer id (e.g. ?deployment__device=abc) is a client error. Return a
+            # 400 instead of letting the .get(id=...) lookup surface an unhandled 500, so
+            # this endpoint matches the 400 the occurrence list returns for the same input.
+            raise api_exceptions.ValidationError(detail="Filter ids must be integers.") from e
 
         return filters
 
@@ -1705,6 +1994,13 @@ class TaxonViewSet(DefaultViewSet, ProjectMixin):
         """
         qs = super().get_queryset()
         project = self.get_active_project()
+        if project and not Project.objects.visible_for_user(self.request.user).filter(pk=project.pk).exists():
+            # The taxa list annotates observed-occurrence data: per-taxon counts and, under
+            # ?with_example_occurrences, example occurrence ids plus detection crop URLs. None
+            # of that is visibility-gated by the annotating subqueries, so a hidden (draft)
+            # project would otherwise leak it to a non-member. Refuse the project the same way
+            # the sibling project-scoped taxa endpoints (top-identifiers, model-agreement) do.
+            raise NotFound("Project not found.")
         if project:
             qs = self.attach_tags_by_project(qs, project)
 
@@ -1799,14 +2095,102 @@ class TaxonViewSet(DefaultViewSet, ProjectMixin):
         if self.action == "list" and "verified" in request.query_params:
             verified_param = BooleanField(required=False).clean(request.query_params.get("verified"))
 
-        return qs.with_verification_counts(
+        # Compute the verified-occurrence rollup once: with_verification_counts needs the
+        # per-taxon counts and the example-occurrence dispatch needs the verified-taxon set.
+        verified_counts = verified_taxon_counts(
+            project,
+            request,
+            occurrence_filters=direct_filters,
+            apply_default_score_filter=apply_default_score_filter,
+            apply_default_taxa_filter=apply_default_taxa_filter,
+        )
+        qs = qs.with_verification_counts(
             project,
             request,
             occurrence_filters=direct_filters,
             apply_default_score_filter=apply_default_score_filter,
             apply_default_taxa_filter=apply_default_taxa_filter,
             verified=verified_param,
+            verified_counts=verified_counts,
         )
+
+        return self.annotate_example_occurrences(
+            qs,
+            project,
+            occurrence_filters=direct_filters,
+            verified_taxon_ids=set(verified_counts.keys()),
+            apply_default_score_filter=apply_default_score_filter,
+            apply_default_taxa_filter=apply_default_taxa_filter,
+        )
+
+    def annotate_example_occurrences(
+        self,
+        qs: QuerySet,
+        project: Project,
+        *,
+        occurrence_filters: models.Q,
+        verified_taxon_ids: set[int],
+        apply_default_score_filter=True,
+        apply_default_taxa_filter=True,
+    ) -> QuerySet:
+        """Add the ``example_occurrence_id`` / ``best_scoring_occurrence_id`` /
+        ``last_detected_occurrence_id`` annotations for the presence-verification Example
+        column (#1320).
+
+        Gated behind the ``with_example_occurrences`` opt-in param: the selecting
+        subqueries are index-served on the default path but degrade to per-row scans under
+        ``?collection=``, so they run only when the client asks for the column. When off,
+        the three ids are annotated ``NULL`` so the serialized shape stays stable.
+        """
+        include_examples = SingleParamSerializer[bool].clean(
+            param_name="with_example_occurrences",
+            field=serializers.BooleanField(required=False, default=False),
+            data=self.request.query_params,
+        )
+        if not include_examples:
+            return qs.annotate(
+                example_occurrence_id=models.Value(None, output_field=models.IntegerField()),
+                best_scoring_occurrence_id=models.Value(None, output_field=models.IntegerField()),
+                last_detected_occurrence_id=models.Value(None, output_field=models.IntegerField()),
+            )
+        return qs.with_example_occurrence_ids(
+            project,
+            self.request,
+            occurrence_filters=occurrence_filters,
+            verified_taxon_ids=verified_taxon_ids,
+            apply_default_score_filter=apply_default_score_filter,
+            apply_default_taxa_filter=apply_default_taxa_filter,
+        )
+
+    def _build_example_occurrence_map(self, taxa) -> dict[int, dict]:
+        """Hydrate the page's ``example_occurrence_id`` annotations into nested objects for
+        the serializer, in one query for the whole page (no per-row lookups).
+
+        ``with_best_detection()`` supplies ``best_detection_id`` and ``best_detection_path``
+        from the same detection; ``ExampleOccurrenceSerializer`` owns the output shape."""
+        occurrence_ids = {getattr(taxon, "example_occurrence_id", None) for taxon in taxa}
+        occurrence_ids.discard(None)
+        if not occurrence_ids:
+            return {}
+        occurrences = (
+            Occurrence.objects.filter(id__in=occurrence_ids)
+            .with_best_detection()
+            .annotate(
+                is_verified=models.Exists(Identification.objects.filter(occurrence=OuterRef("pk"), withdrawn=False)),
+            )
+        )
+        return {occ.id: ExampleOccurrenceSerializer(occ).data for occ in occurrences}
+
+    def paginate_queryset(self, queryset):
+        page = super().paginate_queryset(queryset)
+        if page is not None and self.action == "list":
+            self._example_occurrence_map = self._build_example_occurrence_map(page)
+        return page
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context["example_occurrence_map"] = getattr(self, "_example_occurrence_map", {})
+        return context
 
     def attach_tags_by_project(self, qs: QuerySet, project: Project) -> QuerySet:
         """
@@ -1867,6 +2251,10 @@ class TaxaListViewSet(DefaultViewSet, ProjectMixin):
         qs = super().get_queryset()
         # Annotate with taxa count for better performance
         qs = qs.annotate(annotated_taxa_count=models.Count("taxa"))
+        # Prefetched once here so the serializer's get_projects() and the
+        # membership check in add_m2m_object_permissions() don't hit the
+        # database once per row.
+        qs = qs.prefetch_related("projects")
         project = self.get_active_project()
         if project:
             return qs.filter(projects=project)
@@ -1967,22 +2355,30 @@ class TagViewSet(DefaultViewSet, ProjectMixin):
         return qs
 
 
+class ClassificationFilterSet(FilterSet):
+    """Declared so the browsable API form does not enumerate the taxon table."""
+
+    taxon = RelatedIdFilter()
+
+    class Meta:
+        model = Classification
+        fields = [
+            "taxon",
+            "algorithm",
+            "detection__source_image__project",
+            "detection__source_image__collections",
+        ]
+
+
 class ClassificationViewSet(DefaultViewSet, ProjectMixin):
     """
     API endpoint for viewing and adding classification results from a model.
     """
 
     require_project_for_list = True  # Unfiltered list scans are too expensive on this table
-    queryset = Classification.objects.all().select_related("taxon", "algorithm")  # , "detection")
+    queryset = Classification.objects.all().select_related("taxon", "algorithm", "applied_to__algorithm")
     serializer_class = ClassificationSerializer
-    filterset_fields = [
-        # Docs about slow loading API browser because of large choice fields
-        # https://www.django-rest-framework.org/topics/browsable-api/#handling-choicefield-with-large-numbers-of-items
-        "taxon",
-        "algorithm",
-        "detection__source_image__project",
-        "detection__source_image__collections",
-    ]
+    filterset_class = ClassificationFilterSet
     ordering_fields = [
         "created_at",
         "updated_at",
@@ -2118,6 +2514,21 @@ class PageViewSet(DefaultViewSet):
             return PageSerializer
 
 
+class IdentificationFilterSet(FilterSet):
+    """Declared so the browsable API form does not enumerate the occurrence or taxon tables."""
+
+    occurrence = RelatedIdFilter()
+    taxon = RelatedIdFilter()
+
+    class Meta:
+        model = Identification
+        fields = [
+            "occurrence",
+            "user",
+            "taxon",
+        ]
+
+
 class IdentificationViewSet(DefaultViewSet):
     """
     API endpoint that allows identifications to be viewed or edited.
@@ -2125,11 +2536,7 @@ class IdentificationViewSet(DefaultViewSet):
 
     queryset = Identification.objects.all()
     serializer_class = IdentificationSerializer
-    filterset_fields = [
-        "occurrence",
-        "user",
-        "taxon",
-    ]
+    filterset_class = IdentificationFilterSet
     ordering_fields = [
         "created_at",
         "updated_at",
@@ -2149,6 +2556,85 @@ class IdentificationViewSet(DefaultViewSet):
         self.check_object_permissions(self.request, obj)
 
         serializer.save(user=self.request.user)
+
+    @extend_schema(
+        request=BulkIdentificationRequestSerializer,
+        responses={200: BulkIdentificationResponseSerializer},
+    )
+    @action(detail=False, methods=["post"])
+    def bulk(self, request):
+        """
+        Create many identifications in one request.
+
+        Each item is saved independently: a bad item reports its error under its
+        own index in ``results`` while the rest of the batch still succeeds, so
+        a per-item problem never fails the request. Only a batch-level problem
+        (too many items, a duplicate occurrence, occurrences from more than one
+        project) rejects the whole request with a 400 serializer error instead
+        of the per-item ``results`` shape. See #1371.
+        """
+        request_serializer = BulkIdentificationRequestSerializer(data=request.data)
+        request_serializer.is_valid(raise_exception=True)
+        items = request_serializer.validated_data["identifications"]
+
+        occurrences = resolve_occurrences(items)
+        self._authorize_batch(request, occurrences)
+        results = create_identifications_batch(items, request.user, occurrences)
+
+        created_count = sum(1 for result in results if result["status"] == "created")
+        return Response(
+            {
+                "created_count": created_count,
+                "error_count": len(items) - created_count,
+                "results": results,
+            }
+        )
+
+    def _authorize_batch(self, request, occurrences: dict[int, Occurrence]) -> None:
+        """
+        Authorize the batch against the single project it belongs to.
+
+        A `detail=False` action never passes through `has_object_permission`.
+        Create permission is granted per project, so one check per batch is
+        equivalent to one per occurrence — see `Identification.check_permission`.
+        """
+        if not occurrences:
+            # Nothing resolved, so there is nothing to authorize against or to
+            # write; every item is reported as not found instead.
+            return
+
+        projects = {occurrence.project for occurrence in occurrences.values()}
+        if len(projects) > 1:
+            raise api_exceptions.ValidationError(
+                {"identifications": ["All occurrences in a request must belong to the same project."]}
+            )
+
+        probe = Identification(occurrence=next(iter(occurrences.values())))
+        # Check "create", not the action name: "bulk" is not in the model's CRUD
+        # permission map and would fall through to a permission no role grants.
+        if not probe.check_permission(request.user, "create"):
+            raise PermissionDenied("You do not have permission to identify occurrences in this project.")
+
+
+def station_ref_choices(view, request: Request, model, station_field: str, serializer_class) -> Response:
+    """Choices for the device and site filters: the records the project's stations use.
+
+    Follows the capture set choices pattern (``SourceImageCollectionViewSet.choices``): a slim
+    serializer and one response capped by ``ChoicesPagination``. A station can use a record
+    owned by no project or by another one (legacy data), so this matches on the stations, not
+    the owner. Only names are returned, never the record's other stations. See #1561.
+    """
+    # A missing project_id is a 400 and an unknown project a 404, as in the rest of the API.
+    view.require_project = True
+    project = view.get_active_project()
+    if not Project.objects.visible_for_user(request.user).filter(pk=project.pk).exists():
+        raise NotFound("Project not found.")
+    stations = Deployment.objects.filter(project=project, **{station_field: OuterRef("pk")})
+    queryset = model.objects.filter(Exists(stations)).only("id", "name").order_by("name", "pk")
+    paginator = ChoicesPagination()
+    page = paginator.paginate_queryset(queryset, request, view=view)
+    serializer = serializer_class(page, many=True, context=view.get_serializer_context())
+    return paginator.get_paginated_response(serializer.data)
 
 
 class SiteViewSet(DefaultViewSet, ProjectMixin):
@@ -2177,6 +2663,12 @@ class SiteViewSet(DefaultViewSet, ProjectMixin):
     def list(self, request, *args, **kwargs):
         return super().list(request, *args, **kwargs)
 
+    @extend_schema(parameters=[project_id_doc_param], responses=SiteReferenceSerializer(many=True))
+    @action(detail=False, methods=["get"], name="choices")
+    def choices(self, request: Request) -> Response:
+        """Choices for the site filters on the captures, sessions, occurrences and taxa lists."""
+        return station_ref_choices(self, request, Site, "research_site", SiteReferenceSerializer)
+
 
 class DeviceViewSet(DefaultViewSet, ProjectMixin):
     """
@@ -2203,6 +2695,12 @@ class DeviceViewSet(DefaultViewSet, ProjectMixin):
     @extend_schema(parameters=[project_id_doc_param])
     def list(self, request, *args, **kwargs):
         return super().list(request, *args, **kwargs)
+
+    @extend_schema(parameters=[project_id_doc_param], responses=DeviceReferenceSerializer(many=True))
+    @action(detail=False, methods=["get"], name="choices")
+    def choices(self, request: Request) -> Response:
+        """Choices for the device type filters on the captures, sessions, occurrences and taxa lists."""
+        return station_ref_choices(self, request, Device, "device", DeviceReferenceSerializer)
 
 
 class StorageSourceConnectionTestSerializer(serializers.Serializer):

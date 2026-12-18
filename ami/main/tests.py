@@ -1,18 +1,23 @@
+import copy
 import datetime
 import logging
 import typing
 from io import BytesIO
 
+from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, models
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from guardian.shortcuts import assign_perm, get_perms, remove_perm
 from PIL import Image
 from rest_framework import status
 from rest_framework.test import APIClient, APIRequestFactory, APITestCase
 from rich import print
 
+from ami.base.permissions import add_m2m_object_permissions
 from ami.exports.models import DataExport
 from ami.jobs.models import VALID_JOB_TYPES, Job
 from ami.main.models import (
@@ -34,12 +39,17 @@ from ami.main.models import (
     Taxon,
     TaxonRank,
     group_images_into_events,
+    update_occurrence_determination,
 )
+from ami.ml.models import Algorithm
+from ami.ml.models.algorithm_result import AlgorithmResult
 from ami.ml.models.pipeline import Pipeline
 from ami.ml.models.processing_service import ProcessingService
 from ami.ml.models.project_pipeline_config import ProjectPipelineConfig
+from ami.ml.post_processing.small_size_filter import SizeFilterResultData
 from ami.tests.fixtures.main import (
     create_captures,
+    create_captures_from_files,
     create_detections,
     create_occurrences,
     create_taxa,
@@ -47,173 +57,599 @@ from ami.tests.fixtures.main import (
 )
 from ami.tests.fixtures.storage import populate_bucket
 from ami.users.models import User
-from ami.users.roles import BasicMember, Identifier, MLDataManager, ProjectManager, create_roles_for_project
+from ami.users.roles import (
+    BasicMember,
+    Identifier,
+    MLDataManager,
+    ProjectManager,
+    Researcher,
+    create_roles_for_project,
+)
 
 logger = logging.getLogger(__name__)
 
+NEW_THUMBNAIL_SETTINGS = copy.deepcopy(settings.THUMBNAILS)
+NEW_THUMBNAIL_SETTINGS["SIZES"]["small"]["width"] = 300
 
-class TestProjectSetup(TestCase):
-    def test_project_creation(self):
-        project = Project.objects.create(name="New Project with Defaults", create_defaults=True)
-        self.assertIsInstance(project, Project)
 
-    def test_default_related_models(self):
-        """Test that the default related models are created correctly when a project is created."""
-        project = Project.objects.create(name="New Project with Defaults", create_defaults=True)
+class TestImageThumbnailViews(TestCase):
+    base_url = "http://testserver/api/v2/captures/thumbnails/"
 
-        # Check that the project has a default deployment
-        self.assertGreaterEqual(project.deployments.count(), 1)
-        deployment = project.deployments.first()
-        self.assertIsInstance(deployment, Deployment)
+    def setUp(self) -> None:
+        self.project, self.deployment = setup_test_project()
 
-        # Check that the deployment has a default site
-        self.assertGreaterEqual(project.sites.count(), 1)
-        site = project.sites.first()
-        self.assertIsInstance(site, Site)
+        self.captures = create_captures_from_files(deployment=self.deployment)
+        self.first_capture = self.captures[0][0]
 
-        # Check that the deployment has a default device
-        self.assertGreaterEqual(project.devices.count(), 1)
-        device = project.devices.first()
-        self.assertIsInstance(device, Device)
+        return super().setUp()
 
-        # Check that the project has a default source image collection
-        self.assertGreaterEqual(project.sourceimage_collections.count(), 1)
-        collection = project.sourceimage_collections.first()
-        self.assertIsInstance(collection, SourceImageCollection)
+    def test_thumbnail_no_list(self):
+        response = self.client.get("/api/v2/captures/thumbnails/")
+        self.assertEqual(response.status_code, 405)
 
-    # Disable this test for now, as it requires a more complex setup
-    def no_test_default_permissions(self):
-        pass
+    def test_thumbnail_new(self):
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        thumb = self.first_capture.thumbnails.get(label="small")
+        self.assertEqual(thumb.width, 240)
+        self.assertEqual(thumb.height, 180)
+        self.assertEqual(response.headers["Location"], f"/media/{thumb.path}")
 
-    @override_settings(
-        DEFAULT_PROCESSING_SERVICE_NAME="Default Processing Service",
-        DEFAULT_PROCESSING_SERVICE_ENDPOINT="http://ml_backend:2009/",
-    )
-    def test_processing_service_if_configured(self):
+    def test_thumbnail_new_with_size(self):
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/?label=medium")
+        self.assertEqual(response.status_code, 302)
+        thumb = self.first_capture.thumbnails.get(label="medium")
+        self.assertEqual(thumb.width, 1024)
+        self.assertEqual(thumb.height, 768)
+        self.assertEqual(response.headers["Location"], f"/media/{thumb.path}")
+
+    def test_thumbnail_new_with_large_size(self):
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/?label=large")
+        self.assertEqual(response.status_code, 302)
+        thumb = self.first_capture.thumbnails.get(label="large")
+        # ``width`` stores the requested spec width for the regen gate, not the
+        # encoder output. The test fixture is 1024px wide and PIL's thumbnail()
+        # never upscales, so the stored file keeps its original dimensions.
+        self.assertEqual(thumb.width, 2560)
+        self.assertEqual(thumb.height, 768)
+        self.assertEqual(response.headers["Location"], f"/media/{thumb.path}")
+
+    def test_thumbnail_strips_exif_orientation(self):
+        """Thumbnails must stay in the source file's raw pixel space so detection
+        boxes (stored in raw coordinates) align when overlaid in the UI: neither
+        rotate the pixels nor propagate the EXIF Orientation tag to the output.
         """
-        Test that the default processing service is created if the environment variables are set.
+        from django.core.files.storage import default_storage
+
+        from ami.utils import s3
+
+        ORIENTATION_TAG = 274  # EXIF tag id for Orientation
+        source = Image.new("RGB", (320, 240), (10, 120, 30))
+        exif = source.getexif()
+        exif[ORIENTATION_TAG] = 6  # stored landscape, rotate 90° CW to view
+        buffer = BytesIO()
+        source.save(buffer, format="JPEG", exif=exif)
+
+        assert self.deployment.data_source is not None
+        s3.write_file(self.deployment.data_source.config, self.first_capture.path, buffer.getvalue())
+
+        thumb = self.first_capture.find_or_generate_thumbnail_for_label("large")
+
+        with default_storage.open(thumb.path) as f:
+            output = Image.open(f)
+            output.load()
+
+        # Pixels stay in raw (landscape) space and the orientation tag is gone.
+        self.assertEqual(output.size, (320, 240))
+        self.assertIsNone(output.getexif().get(ORIENTATION_TAG))
+
+    def test_thumbnail_blank_path_row_regenerates(self):
+        """A row with an empty ``path`` (failed or interrupted generation) must
+        trigger regeneration, not redirect to the storage root.
         """
-        from ami.ml.models.processing_service import get_or_create_default_processing_service
+        self.first_capture.thumbnails.create(path="", label="small", width=240, height=180, size=0)
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        thumb = self.first_capture.thumbnails.get(label="small")
+        self.assertTrue(thumb.path)
+        self.assertEqual(response.headers["Location"], f"/media/{thumb.path}")
 
-        project = Project.objects.create(name="Test Project for Processing Service", create_defaults=False)
-
-        service = get_or_create_default_processing_service(project=project, register_pipelines=False)
-        self.assertIsNotNone(service, "Default processing service should be created if environment variables are set.")
-        assert service is not None  # For type checking
-        self.assertIsNotNone(service.endpoint_url)
-        self.assertIsNotNone(service.name)
-        self.assertGreaterEqual(project.processing_services.count(), 1)
-
-    @override_settings(
-        DEFAULT_PROCESSING_SERVICE_NAME=None,
-        DEFAULT_PROCESSING_SERVICE_ENDPOINT=None,
-    )
-    def test_processing_service_if_not_configured(self):
+    def test_thumbnail_redirect_is_browser_cacheable(self):
+        """The 302 must carry Cache-Control so browsers reuse the redirect across
+        page views instead of re-paying the round trip per thumbnail per view.
         """
-        Test that the default processing service is not created if the environment variables are not set.
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Cache-Control"], "private, max-age=300")
+
+    def test_thumbnail_new_with_invalid_size(self):
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/?label=typo")
+        self.assertEqual(response.status_code, 400)
+
+    def test_thumbnail_exists(self):
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        t_id = self.first_capture.thumbnails.first().pk
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(self.first_capture.thumbnails.count(), 1)
+        self.assertEqual(self.first_capture.thumbnails.first().pk, t_id)
+        thumb = self.first_capture.thumbnails.get(label="small")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], f"/media/{thumb.path}")
+
+    def test_thumbnail_exists_newer_modified_source(self):
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        thumb = self.first_capture.thumbnails.first()
+        original_pk = thumb.pk
+        original_thumb_last_modified = thumb.last_modified
+        self.first_capture.last_modified = datetime.datetime.now()
+        self.first_capture.save()
+        self.assertTrue(self.first_capture.last_modified > thumb.last_modified)
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(self.first_capture.thumbnails.count(), 1)
+        # The upsert must reuse the existing row (same PK).
+        refreshed = self.first_capture.thumbnails.get(label="small")
+        self.assertEqual(refreshed.pk, original_pk)
+        # Regen must force-bump last_modified (auto_now_add fires only on INSERT).
+        self.assertGreater(refreshed.last_modified, original_thumb_last_modified)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], f"/media/{refreshed.path}")
+
+    def test_thumbnail_source_last_modified_none_does_not_crash(self):
+        """Legacy SourceImage rows synced before the upload backfill have last_modified=None.
+
+        Once a thumbnail row exists, the regen check used to raise
+        ``TypeError: '<' not supported between instances of 'datetime.datetime' and 'NoneType'``
+        on every subsequent request. Now the comparison should treat None as "no signal of
+        source change" and reuse the cached thumb.
         """
-        from ami.ml.models.processing_service import get_or_create_default_processing_service
+        # First request generates the thumb (last_modified=None at this point is fine because
+        # the short-circuit on ``not thumb`` doesn't reach the comparison).
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        thumb_id = self.first_capture.thumbnails.first().pk
 
-        project = Project.objects.create(name="Test Project for Processing Service", create_defaults=False)
+        # Simulate a legacy row with no source mtime.
+        SourceImage.objects.filter(pk=self.first_capture.pk).update(last_modified=None)
 
-        service = get_or_create_default_processing_service(project=project)
-        self.assertIsNone(
-            service, "Default processing service should not be created if environment variables are not set."
+        # Second request must reuse the cached thumb, not raise.
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.first_capture.thumbnails.count(), 1)
+        self.assertEqual(self.first_capture.thumbnails.first().pk, thumb_id)
+
+    def test_thumbnail_regen_reuses_row_via_upsert(self):
+        """Regenerating an existing thumbnail must upsert into the same row, not
+        delete-then-recreate (which under concurrent gen destroyed the other
+        racer's row and storage blob).
+
+        Triggers the regen path by making the cached row's width stale (as if
+        ``settings.THUMBNAILS`` changed since generation), then re-requesting.
+        Asserts the row's primary key is preserved (proving
+        ``update_or_create`` UPDATE was used, not a fresh INSERT after a
+        DELETE).
+        """
+        # First request populates the cache.
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        original_thumb = self.first_capture.thumbnails.get(label="small")
+        original_pk = original_thumb.pk
+
+        # Make the cached row stale so the regen branch fires.
+        self.first_capture.thumbnails.filter(label="small").update(width=9999)
+
+        # Regen must reuse the same row and not raise on the (source_image, label)
+        # UniqueConstraint.
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.first_capture.thumbnails.filter(label="small").count(), 1)
+        self.assertEqual(self.first_capture.thumbnails.get(label="small").pk, original_pk)
+
+    def test_upload_handler_backfills_last_modified(self):
+        """``create_source_image_from_upload`` must set ``last_modified`` so uploaded
+        captures match the parity of S3-synced ones and can be invalidated when re-uploaded.
+        """
+        from ami.main.models import create_source_image_from_upload
+
+        png = BytesIO()
+        Image.new("RGB", (320, 240), (255, 0, 0)).save(png, format="JPEG")
+        png.seek(0)
+        upload = SimpleUploadedFile("20200101000000-test.jpg", png.read(), content_type="image/jpeg")
+        before = timezone.now()
+        captured = create_source_image_from_upload(image=upload, deployment=self.deployment, process_now=False)
+        after = timezone.now()
+
+        self.assertIsNotNone(captured.last_modified)
+        self.assertGreaterEqual(captured.last_modified, before)
+        self.assertLessEqual(captured.last_modified, after)
+
+    @override_settings(THUMBNAILS={"STORAGE_PREFIX": "thumbnails/", "SIZES": {}})
+    def test_thumbnail_empty_sizes_returns_clear_error(self):
+        """If THUMBNAILS['SIZES'] is empty the endpoint must return a clear API error,
+        not 500 with ``StopIteration`` from ``next(iter(empty))``.
+        """
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 404)
+        self.assertIn(b"No thumbnail sizes", response.content)
+
+    def test_thumbnail_non_rgb_source_converts(self):
+        """RGBA/P/etc. source images must be converted to RGB before JPEG encode."""
+        from unittest import mock
+
+        rgba_buf = BytesIO()
+        Image.new("RGBA", (320, 240), (255, 0, 0, 128)).save(rgba_buf, format="PNG")
+        rgba_bytes = rgba_buf.getvalue()
+
+        with mock.patch("ami.main.models.fetch_image_content", return_value=rgba_bytes):
+            response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+
+        self.assertEqual(response.status_code, 302)
+        thumb = self.first_capture.thumbnails.get(label="small")
+        self.assertEqual(thumb.width, 240)
+
+    @override_settings(THUMBNAILS=NEW_THUMBNAIL_SETTINGS)
+    def test_thumbnail_settings_change_regenerates(self):
+        # A pre-existing different size thumb
+        self.first_capture.thumbnails.create(path="thumbs/test", label="small", width=240, height=180, size=0)
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(self.first_capture.thumbnails.count(), 1)
+        thumb = self.first_capture.thumbnails.get(label="small")
+        self.assertEqual(thumb.width, 300)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], f"/media/{thumb.path}")
+
+    def test_thumbnail_row_stores_spec_width_not_encoder_output(self):
+        """``PIL.Image.thumbnail()`` preserves aspect ratio and can emit a width
+        1-2px below the requested spec (e.g. 239 for a 240 spec). The row must
+        record the spec width — it identifies which configured size the row
+        satisfies — otherwise the strict-equality regen gate treats the row as
+        stale and regenerates on every request. See #1331.
+        """
+        from unittest import mock
+
+        original_thumbnail = Image.Image.thumbnail
+
+        def rounding_thumbnail(img, size, *args, **kwargs):
+            # Simulate Pillow's aspect-preserving rounding landing 1px under spec.
+            original_thumbnail(img, (size[0] - 1, size[1]), *args, **kwargs)
+
+        with mock.patch.object(Image.Image, "thumbnail", rounding_thumbnail):
+            response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        thumb = self.first_capture.thumbnails.get(label="small")
+        spec_width = settings.THUMBNAILS["SIZES"]["small"]["width"]
+        self.assertEqual(thumb.width, spec_width)
+        first_gen_marker = thumb.last_modified
+
+        # Second request must reuse the cached row. A regen force-bumps
+        # ``last_modified``, so an unchanged value proves the gate held.
+        response = self.client.get(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/")
+        self.assertEqual(response.status_code, 302)
+        refreshed = self.first_capture.thumbnails.get(label="small")
+        self.assertEqual(refreshed.last_modified, first_gen_marker)
+
+    def test_captures_response_includes_thumbnail_urls(self):
+        response = self.client.get(f"/api/v2/captures/{self.first_capture.pk}/?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, 200)
+        rec = response.json()
+        self.assertIn("thumbnails", rec)
+        self.assertURLEqual(rec["thumbnails"]["small"], f"{self.base_url}{self.first_capture.pk}/?label=small")
+        self.assertURLEqual(rec["thumbnails"]["medium"], f"{self.base_url}{self.first_capture.pk}/?label=medium")
+
+    def test_captures_list_response_includes_thumbnail_urls(self):
+        response = self.client.get(f"/api/v2/captures/?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, 200)
+        capture_json = response.json()["results"][0]
+        self.assertIn("thumbnails", capture_json)
+        self.assertURLEqual(
+            capture_json["thumbnails"]["small"], f"{self.base_url}{self.first_capture.pk}/?label=small"
+        )
+        self.assertURLEqual(
+            capture_json["thumbnails"]["medium"], f"{self.base_url}{self.first_capture.pk}/?label=medium"
         )
 
-    @override_settings(
-        DEFAULT_PROCESSING_SERVICE_NAME="Default Processing Service",
-        DEFAULT_PROCESSING_SERVICE_ENDPOINT="http://ml_backend:2000/",
-        DEFAULT_PIPELINES_ENABLED=[],  # All pipelines DISABLED by default
-    )
-    def test_processing_service_with_disabled_pipelines(self):
+    def test_session_example_captures_response_includes_thumbnail_urls(self):
+        response = self.client.get(f"/api/v2/events/?deployment={self.deployment.pk}")
+        self.assertEqual(response.status_code, 200)
+        capture_json = response.json()["results"][0]["example_captures"][0]
+        self.assertIn("thumbnails", capture_json)
+        self.assertURLEqual(capture_json["thumbnails"]["small"], f"{self.base_url}{capture_json['id']}/?label=small")
+        self.assertURLEqual(capture_json["thumbnails"]["medium"], f"{self.base_url}{capture_json['id']}/?label=medium")
+
+    def test_session_first_capture_response_includes_thumbnail_urls(self):
+        response = self.client.get(f"/api/v2/events/{self.deployment.events.all()[0].pk}/")
+        self.assertEqual(response.status_code, 200)
+        capture_json = response.json()["first_capture"]
+        self.assertIn("thumbnails", capture_json)
+        self.assertURLEqual(capture_json["thumbnails"]["small"], f"{self.base_url}{capture_json['id']}/?label=small")
+        self.assertURLEqual(capture_json["thumbnails"]["medium"], f"{self.base_url}{capture_json['id']}/?label=medium")
+
+    def test_source_image_delete_cascades_to_thumbnails(self):
+        """Deleting a SourceImage must cascade-delete its SourceImageThumbnail rows.
+
+        The previous SET_NULL FK left orphan rows (and their storage blobs) forever
+        with no reaper. CASCADE + the pre_delete signal in ami.main.signals together
+        guarantee the row is gone and the blob is cleaned up.
         """
-        Test that the default processing service is created with all pipelines disabled
-        if DEFAULT_PIPELINES_ENABLED is any empty list.
+        from ami.main.models import SourceImageThumbnail
+
+        # Pre-populate two thumbnail rows for the capture.
+        for label, width in [("small", 240), ("medium", 1024)]:
+            self.first_capture.thumbnails.create(
+                path=f"thumbnails/cascadetest_{label}.jpg", label=label, width=width, height=180, size=42
+            )
+        capture_pk = self.first_capture.pk
+        self.assertEqual(SourceImageThumbnail.objects.filter(source_image_id=capture_pk).count(), 2)
+
+        # Delete the parent capture.
+        self.first_capture.delete()
+
+        # Thumbnail rows must be gone via CASCADE.
+        self.assertEqual(SourceImageThumbnail.objects.filter(source_image_id=capture_pk).count(), 0)
+
+    def test_thumbnail_delete_removes_storage_blob(self):
+        """The pre_delete signal must call default_storage.delete on the row's path.
+
+        Covers both explicit row deletes and CASCADE deletes — the signal fires for
+        both. Use FileSystemStorage's exists() to verify the blob is gone.
         """
-        project = Project.objects.create(name="Test Project for Processing Service", create_defaults=True)
-        processing_service = project.processing_services.first()
-        assert processing_service is not None
-        # There should be at least two pipelines created by default
-        self.assertGreaterEqual(processing_service.pipelines.count(), 2)
-        # All pipelines should be disabled by default
-        project_pipeline_configs = ProjectPipelineConfig.objects.filter(project=project)
-        for config in project_pipeline_configs:
-            self.assertFalse(
-                config.enabled,
-                f"Pipeline {config.pipeline.name} should be disabled for project {project.name}.",
+        from django.core.files.base import ContentFile
+        from django.core.files.storage import default_storage
+
+        # Plant a real blob in storage and wire up a row pointing at it.
+        path = default_storage.save("thumbnails/signal_test.jpg", ContentFile(b"\x00\x01\x02\x03"))
+        self.assertTrue(default_storage.exists(path))
+
+        thumb = self.first_capture.thumbnails.create(path=path, label="small", width=240, height=180, size=4)
+        thumb.delete()
+
+        self.assertFalse(default_storage.exists(path), "pre_delete signal must clean the storage blob")
+
+    def test_serializer_emits_storage_url_when_thumb_row_exists(self):
+        """Warm-path optimization: when a SourceImageThumbnail row exists with the
+        configured width, the serializer must emit ``default_storage.url(row.path)``
+        directly instead of the lazy-regen route URL. This is the whole point of
+        the direct-URLs change — every cached thumbnail must skip Django on the
+        warm path.
+        """
+        from django.core.files.storage import default_storage
+
+        # Pre-create a thumbnail row whose width matches THUMBNAILS['SIZES']['small'].
+        configured_width = settings.THUMBNAILS["SIZES"]["small"]["width"]
+        self.first_capture.thumbnails.create(
+            path="thumbnails/cached/abc.jpg", label="small", width=configured_width, height=180, size=42
+        )
+
+        response = self.client.get(f"/api/v2/captures/{self.first_capture.pk}/?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, 200)
+        small_url = response.json()["thumbnails"]["small"]
+
+        # ``small`` should be the storage URL, not the route URL.
+        expected_storage_url = default_storage.url("thumbnails/cached/abc.jpg")
+        self.assertEqual(small_url, expected_storage_url)
+        # ``medium`` has no cached row → falls back to the route URL.
+        self.assertURLEqual(
+            response.json()["thumbnails"]["medium"], f"{self.base_url}{self.first_capture.pk}/?label=medium"
+        )
+
+    def test_serializer_falls_back_to_route_url_when_width_mismatches_spec(self):
+        """Any width != the configured spec → route URL so the next browser fetch
+        triggers lazy regen via the redirect viewset. The check is strict equality,
+        so this covers both a changed setting (stored wider/narrower than spec) and
+        legacy rows that recorded PIL's rounded output (e.g. 239 for a 240 spec)
+        before the #1306 spec-width fix — those self-heal through one regeneration.
+        """
+        configured_width = settings.THUMBNAILS["SIZES"]["small"]["width"]
+        # +100 = settings changed since last gen; -1 = legacy encoder rounding.
+        for delta in (100, -1):
+            with self.subTest(delta=delta):
+                self.first_capture.thumbnails.update_or_create(
+                    label="small",
+                    defaults={
+                        "path": f"thumbnails/stale/{delta}.jpg",
+                        "width": configured_width + delta,
+                        "height": 180,
+                        "size": 42,
+                    },
+                )
+                response = self.client.get(f"/api/v2/captures/{self.first_capture.pk}/?project_id={self.project.pk}")
+                self.assertEqual(response.status_code, 200)
+                self.assertURLEqual(
+                    response.json()["thumbnails"]["small"], f"{self.base_url}{self.first_capture.pk}/?label=small"
+                )
+
+    def test_serializer_falls_back_to_route_url_when_source_changed(self):
+        """If the source image was re-uploaded after the cached row was
+        generated (``source.last_modified > row.last_modified``), the serializer
+        must emit the route URL so the next browser fetch regenerates via the
+        redirect viewset. Mirrors the predicate the generator already uses.
+
+        Guards https://github.com/RolnickLab/antenna/pull/1331#discussion_r3373715397.
+        """
+        configured_width = settings.THUMBNAILS["SIZES"]["small"]["width"]
+        # Row generated at T0. ``last_modified`` is ``auto_now_add`` so set
+        # ``self.first_capture.last_modified`` to a later timestamp via UPDATE
+        # below to flip the staleness predicate.
+        self.first_capture.thumbnails.create(
+            path="thumbnails/preupload/abc.jpg", label="small", width=configured_width, height=180, size=42
+        )
+        # Source bytes were re-uploaded after the cached row was written.
+        SourceImage.objects.filter(pk=self.first_capture.pk).update(
+            last_modified=timezone.now() + datetime.timedelta(minutes=1)
+        )
+
+        response = self.client.get(f"/api/v2/captures/{self.first_capture.pk}/?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, 200)
+        # Source-changed → emit route URL so the redirect viewset regenerates.
+        self.assertURLEqual(
+            response.json()["thumbnails"]["small"], f"{self.base_url}{self.first_capture.pk}/?label=small"
+        )
+
+    def test_thumbnail_urls_model_method_emits_warm_and_route(self):
+        """``SourceImage.thumbnail_urls`` is the single source of truth for the
+        per-label URL contract: warm storage URL when a cached row exists at
+        the configured width, route URL otherwise.
+
+        Exercising the model method directly keeps the contract regression-tested
+        even if the serializer surface changes (e.g. a future template tag or
+        management command that needs the same dict).
+        """
+        from django.core.files.storage import default_storage
+
+        configured_width = settings.THUMBNAILS["SIZES"]["small"]["width"]
+        self.first_capture.thumbnails.create(
+            path="thumbnails/cached/direct.jpg", label="small", width=configured_width, height=180, size=42
+        )
+
+        # Prefetch via ``with_thumbnails()`` to exercise the warm path; without the
+        # prefetch the method emits route URLs without querying (see the test below).
+        capture = SourceImage.objects.with_thumbnails().get(pk=self.first_capture.pk)
+        urls = capture.thumbnail_urls(request=None)
+
+        # Warm path → direct storage URL for the cached label.
+        self.assertEqual(urls["small"], default_storage.url("thumbnails/cached/direct.jpg"))
+        # Cold path → route URL for labels without a cached row. With ``request=None``
+        # the URL is path-only (no scheme/host) — matches DRF's reverse() contract.
+        self.assertIn(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/", urls["medium"])
+        self.assertIn("label=medium", urls["medium"])
+
+    def test_thumbnail_urls_without_prefetch_emits_route_urls_without_querying(self):
+        """Without prefetched thumbnails, ``thumbnail_urls`` must not fire a
+        per-object SELECT (an N+1 in list contexts) — it falls back to route URLs.
+        A cached row exists here, but the un-prefetched call must ignore it rather
+        than query for it."""
+        configured_width = settings.THUMBNAILS["SIZES"]["small"]["width"]
+        self.first_capture.thumbnails.create(
+            path="thumbnails/cached/noprefetch.jpg", label="small", width=configured_width, height=180, size=42
+        )
+
+        capture = SourceImage.objects.get(pk=self.first_capture.pk)
+        with self.assertNumQueries(0):
+            urls = capture.thumbnail_urls(request=None)
+
+        # Cached row ignored (not prefetched) → route URL, not the storage URL.
+        self.assertIn(f"/api/v2/captures/thumbnails/{self.first_capture.pk}/", urls["small"])
+        self.assertIn("label=small", urls["small"])
+
+    def test_warm_list_serves_storage_urls_with_single_thumbnail_query(self):
+        """The contract this PR exists to deliver: a warm gallery list serves direct
+        storage URLs while reading the thumbnail table once (the prefetch), not once
+        per row.
+
+        Runtime no longer enforces the prefetch (un-prefetched falls back to route
+        URLs without querying), so this test is the only guard against both
+        regressions: dropping ``with_thumbnails()`` from the viewset (→ route URLs,
+        the perf win silently lost) and a per-row lazy read (→ N+1). Needs a
+        multi-row fixture — a single row hides an N+1.
+        """
+        from django.core.files.storage import default_storage
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        configured_width = settings.THUMBNAILS["SIZES"]["small"]["width"]
+        captures = list(SourceImage.objects.filter(deployment=self.deployment))
+        self.assertGreater(len(captures), 1, "need >1 capture to detect an N+1")
+        for cap in captures:
+            cap.thumbnails.create(
+                path=f"thumbnails/warm/{cap.pk}.jpg", label="small", width=configured_width, height=180, size=42
             )
 
-    @override_settings(
-        DEFAULT_PROCESSING_SERVICE_NAME="Default Processing Service",
-        DEFAULT_PROCESSING_SERVICE_ENDPOINT="http://ml_backend:2000/",
-        DEFAULT_PIPELINES_ENABLED=None,  # All pipelines ENABLED by default
-    )
-    def test_processing_service_with_enabled_pipelines(self):
-        """
-        Test that the default processing service is created with all pipelines enabled
-        if the DEFAULT_PIPELINES_ENABLED setting is None (or missing).
-        """
-        project = Project.objects.create(name="Test Project for Processing Service", create_defaults=True)
-        processing_service = project.processing_services.first()
-        assert processing_service is not None
-        # There should be at least two pipelines created by default
-        self.assertGreaterEqual(processing_service.pipelines.count(), 2)
-        # All pipelines should be enabled by default
-        project_pipeline_configs = ProjectPipelineConfig.objects.filter(project=project)
-        for config in project_pipeline_configs:
-            self.assertTrue(
-                config.enabled,
-                f"Pipeline {config.pipeline.name} should be enabled for project {project.name}.",
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(f"/api/v2/captures/?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, 200)
+
+        results = response.json()["results"]
+        self.assertGreater(len(results), 1)
+        for rec in results:
+            # Warm row → direct storage URL (regression guard: dropped prefetch → route URL).
+            self.assertEqual(
+                rec["thumbnails"]["small"],
+                default_storage.url(f"thumbnails/warm/{rec['id']}.jpg"),
             )
 
-    @override_settings(
-        DEFAULT_PROCESSING_SERVICE_NAME="Default Processing Service",
-        DEFAULT_PROCESSING_SERVICE_ENDPOINT="http://ml_backend:2000/",  # should have at least two pipelines
-        DEFAULT_PIPELINES_ENABLED=["constant"],
-    )
-    def test_existing_processing_service_new_project(self):
+        thumb_queries = [q for q in ctx.captured_queries if "sourceimagethumbnail" in q["sql"].lower()]
+        self.assertLessEqual(
+            len(thumb_queries), 1, f"thumbnails must be one prefetch, not per-row; got {len(thumb_queries)}"
+        )
+
+
+class TestThumbnailDraftProjectVisibility(APITestCase):
+    """PR #1306 follow-up: draft (non-public) projects must not route thumbnails
+    through the auth-gated thumbnail endpoint.
+
+    The frontend loads thumbnails via an anonymous ``<img>`` tag, which cannot send
+    an Authorization header, so a draft project's gated thumbnail endpoint returns
+    401 and the image renders broken. The serializer omits thumbnail URLs for draft
+    projects so the frontend falls back to the capture's source URL (``capture.url``,
+    the pre-thumbnail-layer behavior). Public projects keep server-generated thumbnails.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.superuser = User.objects.create_superuser(email="thumb-draft-admin@insectai.org", password="secret")
+        # Superuser can view captures of a draft project; we assert on the serialized
+        # ``thumbnails`` field, which is independent of who is viewing.
+        self.client.force_authenticate(self.superuser)
+
+    def _make_project_with_captures(self, draft: bool):
+        project, deployment = setup_test_project(reuse=False)
+        if draft:
+            project.draft = True
+            project.save(update_fields=["draft"])
+        captures = create_captures_from_files(deployment=deployment)
+        return project, deployment, [c[0] for c in captures]
+
+    def test_public_project_returns_thumbnail_urls(self):
+        project, _, captures = self._make_project_with_captures(draft=False)
+        response = self.client.get(f"/api/v2/captures/{captures[0].pk}/?project_id={project.pk}")
+        self.assertEqual(response.status_code, 200)
+        thumbnails = response.json()["thumbnails"]
+        self.assertIsNotNone(thumbnails)
+        self.assertIn("small", thumbnails)
+
+    def test_draft_project_omits_thumbnail_urls(self):
+        project, _, captures = self._make_project_with_captures(draft=True)
+        response = self.client.get(f"/api/v2/captures/{captures[0].pk}/?project_id={project.pk}")
+        self.assertEqual(response.status_code, 200)
+        rec = response.json()
+        # No thumbnail endpoint URLs -> frontend falls back to the capture's source URL.
+        self.assertIsNone(rec["thumbnails"])
+        self.assertTrue(rec["url"], "source URL must still be provided for fallback")
+
+    @override_settings(CACHALOT_ENABLED=False)
+    def test_thumbnails_check_does_not_fetch_project_per_capture(self):
+        """Reading ``project.thumbnails_enabled`` per capture must not trigger a query.
+
+        The list queryset ``select_related("project")`` so the FK is populated via the
+        main JOIN. Without it the serializer would lazy-load ``obj.project`` once per
+        capture row — an N+1. We assert no standalone per-row fetch of the project
+        table occurs. Query caching is disabled so the count reflects real DB hits.
         """
-        Create a new project, enable all pipelines.
-        Create a 2nd project, ensure that the same processing service is used and only the enabled pipelines are
-        registered.
-        """
-        enabled_pipelines = ["constant"]
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
 
-        project_one = Project.objects.create(name="Test Project One", create_defaults=True)
+        project, _, captures = self._make_project_with_captures(draft=True)
+        self.assertGreater(len(captures), 1, "need a multi-row fixture to detect an N+1")
 
-        # Enable all pipelines for the first project
-        ProjectPipelineConfig.objects.filter(project=project_one).update(enabled=True)
+        url = f"/api/v2/captures/?project_id={project.pk}"
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertGreater(len(response.json()["results"]), 1, "need >1 result row to detect an N+1")
 
-        project_two = Project.objects.create(name="Test Project Two", create_defaults=True)
-
-        project_one_processing_service = project_one.processing_services.first()
-        project_two_processing_service = project_two.processing_services.first()
-
-        assert project_one_processing_service is not None
-        assert project_two_processing_service is not None
-
-        # Ensure only the same processing service instance is used (and they are not None)
+        # A lazy-load of ``obj.project`` reads the project table as the primary FROM
+        # (``SELECT ... FROM main_project WHERE id = ?``); the JOINed list query does
+        # not. Match without quoted identifiers so it is not tied to one DB backend.
+        per_row_project_fetches = [
+            q for q in ctx.captured_queries if "from main_project" in q["sql"].lower().replace('"', "")
+        ]
         self.assertEqual(
-            project_one_processing_service,
-            project_two_processing_service,
-            "Both projects should use the same processing service instance.",
+            len(per_row_project_fetches),
+            0,
+            f"project table fetched {len(per_row_project_fetches)} times across "
+            f"{len(captures)} captures (expected 0 via select_related)",
         )
-
-        # Ensure that only the enabled pipelines are enabled for the second project
-        project_two_pipeline_configs = ProjectPipelineConfig.objects.filter(project=project_two)
-        self.assertGreaterEqual(project_two_pipeline_configs.count(), 2, "Project should have at least two pipelines.")
-        for config in project_two_pipeline_configs:
-            if config.pipeline.slug in enabled_pipelines:
-                self.assertTrue(
-                    config.enabled,
-                    f"Pipeline {config.pipeline.name} should be enabled for project {project_two.name}.",
-                )
-            else:
-                self.assertFalse(
-                    config.enabled,
-                    f"Pipeline {config.pipeline.name} should not be enabled for project {project_two.name}.",
-                )
 
 
 class TestImageGrouping(TestCase):
@@ -439,6 +875,170 @@ class TestImageGrouping(TestCase):
 
         # No occurrence should be left pointing at a deleted/missing event.
         assert Occurrence.objects.filter(deployment=self.deployment, event__isnull=True).count() == 0
+
+    def _create_burst(self, start: datetime.datetime, n: int, interval_minutes: int = 5):
+        """Create ``n`` captures spaced ``interval_minutes`` apart starting at ``start``."""
+        import pathlib
+        import uuid
+
+        for i in range(n):
+            SourceImage.objects.create(
+                deployment=self.deployment,
+                timestamp=start + datetime.timedelta(minutes=i * interval_minutes),
+                path=pathlib.Path("test") / f"{uuid.uuid4().hex[:8]}_burst_{i}.jpg",
+            )
+
+    def test_cross_midnight_bursts_split_by_short_gap(self):
+        """
+        User-reported pattern: a "night" with a multi-hour off-window between
+        bursts that crosses midnight gets split into two separate Events at
+        the default 2 h gap, because the second burst's start_date is on the
+        next calendar day. Bumping ``max_time_gap`` past the off-window
+        merges both bursts into a single timestamp_group whose start_date
+        determines the group_by date, yielding one Event.
+        """
+        # Burst A: 22:00–22:25 on day N
+        self._create_burst(datetime.datetime(2023, 8, 5, 22, 0), n=6, interval_minutes=5)
+        # Burst B: 01:00–01:25 on day N+1 (off-window = 2 h 35 min, crosses midnight)
+        self._create_burst(datetime.datetime(2023, 8, 6, 1, 0), n=6, interval_minutes=5)
+
+        # Default 2 h gap → splits into two Events on different dates.
+        events_default = group_images_into_events(
+            deployment=self.deployment,
+            max_time_gap=datetime.timedelta(hours=2),
+        )
+        assert len(events_default) == 2, f"expected 2 Events at 2h gap, got {len(events_default)}"
+
+        # 4 h gap (off-window 2h35m < 4h) → single timestamp_group → one Event.
+        events_widened = group_images_into_events(
+            deployment=self.deployment,
+            max_time_gap=datetime.timedelta(hours=4),
+        )
+        assert len(events_widened) == 1, f"expected 1 Event at 4h gap, got {len(events_widened)}"
+
+    def test_same_date_bursts_merge_regardless_of_gap(self):
+        """
+        Inverse of the above: bursts that DON'T cross midnight collide on
+        ``group_by = start_date.date()`` even when the gap setting would
+        split them into separate timestamp_groups. This is the #904 caveat
+        — sub-day session-splits are masked by date-keyed Event reuse.
+        Documenting current behavior so a future fix (e.g. noon-to-noon
+        keying) has a regression target.
+        """
+        # Two bursts on the SAME calendar date with a 1 h 35 min off-window between.
+        self._create_burst(datetime.datetime(2023, 8, 5, 20, 0), n=6, interval_minutes=5)
+        self._create_burst(datetime.datetime(2023, 8, 5, 22, 0), n=6, interval_minutes=5)
+
+        # 1 h gap → splits into two timestamp_groups, but both start_date.date()
+        # is 2023-08-05 → get_or_create collides → ONE Event.
+        # group_images_into_events returns one entry per timestamp_group (with
+        # duplicates when groups reuse the same Event), so assert on the DB count.
+        group_images_into_events(
+            deployment=self.deployment,
+            max_time_gap=datetime.timedelta(hours=1),
+        )
+        db_event_count = Event.objects.filter(deployment=self.deployment).count()
+        assert db_event_count == 1, f"expected 1 Event due to date collision, got {db_event_count}"
+
+    def test_session_time_gap_seconds_is_used_when_no_explicit_gap(self):
+        """
+        When ``max_time_gap`` is not passed, ``group_images_into_events``
+        falls back to ``deployment.project.session_time_gap_seconds``. Verify
+        the project setting actually drives the split decision.
+        """
+        # Same cross-midnight burst pattern as the first test.
+        self._create_burst(datetime.datetime(2023, 8, 5, 22, 0), n=6, interval_minutes=5)
+        self._create_burst(datetime.datetime(2023, 8, 6, 1, 0), n=6, interval_minutes=5)
+
+        # Project setting at 2 h (= 7200 s) → splits across midnight.
+        self.project.session_time_gap_seconds = 2 * 60 * 60
+        self.project.save()
+        # Bust the cached deployment.project relation so the function reads the new value.
+        self.deployment.refresh_from_db()
+        group_images_into_events(deployment=self.deployment)
+        count_2h = Event.objects.filter(deployment=self.deployment).count()
+        assert count_2h == 2, f"expected 2 Events at project setting 7200s, got {count_2h}"
+
+        # Project setting at 4 h (= 14400 s) → off-window 2h35m fits → single Event.
+        self.project.session_time_gap_seconds = 4 * 60 * 60
+        self.project.save()
+        self.deployment.refresh_from_db()
+        group_images_into_events(deployment=self.deployment)
+        count_4h = Event.objects.filter(deployment=self.deployment).count()
+        assert count_4h == 1, f"expected 1 Event at project setting 14400s, got {count_4h}"
+
+    def test_invalid_session_time_gap_falls_back_to_default(self):
+        """
+        Non-positive (0 or negative) ``session_time_gap_seconds`` would
+        otherwise split every timestamp into its own Event. Guard by falling
+        back to the historical 120-minute default and logging a warning.
+        """
+        self._create_burst(datetime.datetime(2023, 8, 5, 22, 0), n=6, interval_minutes=5)
+        self._create_burst(datetime.datetime(2023, 8, 6, 1, 0), n=6, interval_minutes=5)
+
+        for bad_value in (0, -1, -7200):
+            Event.objects.filter(deployment=self.deployment).delete()
+            self.project.session_time_gap_seconds = bad_value
+            self.project.save()
+            self.deployment.refresh_from_db()
+            group_images_into_events(deployment=self.deployment)
+            count = Event.objects.filter(deployment=self.deployment).count()
+            # Default 120-min gap on this cross-midnight pattern → 2 Events,
+            # NOT 12 (which is what bad_value=0 would produce without the guard).
+            assert count == 2, f"expected 2 Events at gap={bad_value} (default fallback), got {count}"
+
+    def test_regroup_is_idempotent_under_concurrent_calls(self):
+        """
+        ``group_images_into_events`` holds a per-deployment cache lock so
+        concurrent calls (admin, API action, autoregroup-on-save, sync-stage)
+        collapse to a single in-flight run. The second call should return an
+        empty list without creating any Events.
+        """
+        from django.core.cache import cache
+
+        lock_key = f"regroup_events:lock:deployment:{self.deployment.pk}"
+        # Make sure no stale lock from a prior test leaks in.
+        cache.delete(lock_key)
+
+        self._create_burst(datetime.datetime(2023, 8, 5, 22, 0), n=6, interval_minutes=5)
+        Event.objects.filter(deployment=self.deployment).delete()
+
+        # Pre-take the lock with a token we control.
+        cache.add(lock_key, "other-run-token", timeout=60)
+        try:
+            result = group_images_into_events(deployment=self.deployment)
+        finally:
+            cache.delete(lock_key)
+
+        assert result == [], "Locked run should return empty list"
+        assert Event.objects.filter(deployment=self.deployment).count() == 0, "Locked run should not create Events"
+
+        # Without the pre-taken lock, the next call should run normally and release the lock.
+        events = group_images_into_events(deployment=self.deployment)
+        assert len(events) >= 1, "Unlocked run should produce Events"
+        assert cache.get(lock_key) is None, "Lock should be released after the function returns"
+
+    def test_regroup_lock_release_does_not_clobber_a_newer_owner(self):
+        """
+        Token-based lock release: if our run takes longer than the lock TTL and
+        another caller acquires the same key with a fresh token, our ``finally``
+        block must not delete the other caller's lock.
+        """
+        from django.core.cache import cache
+
+        from ami.main.models import _regroup_lock
+
+        lock_key = f"regroup_events:lock:deployment:{self.deployment.pk}"
+        cache.delete(lock_key)
+
+        with _regroup_lock(self.deployment.pk) as acquired:
+            assert acquired, "Should acquire the lock on first try"
+            # Simulate the TTL expiring and a newer caller taking the lock.
+            cache.set(lock_key, "newer-owner-token", timeout=60)
+
+        # Our `finally` ran. The newer owner's lock should still be there.
+        assert cache.get(lock_key) == "newer-owner-token", "Expired-lock release must not clobber the newer owner"
+        cache.delete(lock_key)
 
     def test_pruning_empty_events(self):
         from ami.main.models import delete_empty_events
@@ -874,7 +1474,7 @@ class TestTaxonomy(TestCase):
         from ami.main.models import Taxon
 
         tree = Taxon.objects.tree()
-        self.assertDictContainsSubset({"taxon": Taxon.objects.get(name="Lepidoptera")}, tree)
+        self.assertEqual(tree["taxon"], Taxon.objects.get(name="Lepidoptera"))
 
     def test_rank_formatting(self):
         """
@@ -1130,54 +1730,6 @@ class TestTaxonomyViews(TestCase):
                 self.assertEqual(occurrence_count_total, occurrence_count_direct)
 
 
-class TestIdentification(APITestCase):
-    def setUp(self) -> None:
-        project, deployment = setup_test_project()
-        create_taxa(project=project)
-        create_captures(deployment=deployment)
-        create_occurrences(deployment=deployment, num=5)
-        self.project = project
-        self.user = User.objects.create_user(  # type: ignore
-            email="testuser@insectai.org",
-            is_staff=True,
-            is_superuser=True,
-        )
-        self.factory = APIRequestFactory()
-        self.client.force_authenticate(user=self.user)
-        return super().setUp()
-
-    def test_identification(self):
-        from ami.main.models import Identification, Taxon
-
-        """
-        Post a new identification suggestion and check that it changed the occurrence's determination.
-        """
-
-        suggest_id_endpoint = f"/api/v2/identifications/?project_id={self.project.pk}"
-        taxa = Taxon.objects.filter(projects=self.project)
-        assert taxa.count() > 1
-
-        occurrence = Occurrence.objects.filter(project=self.project).exclude(determination=None)[0]
-        original_taxon = occurrence.determination
-        assert original_taxon is not None
-        new_taxon = Taxon.objects.exclude(pk=original_taxon.pk)[0]
-        comment = "Test identification comment"
-
-        response = self.client.post(
-            suggest_id_endpoint,
-            {
-                "occurrence_id": occurrence.pk,
-                "taxon_id": new_taxon.pk,
-                "comment": comment,
-            },
-        )
-        self.assertEqual(response.status_code, 201)
-        occurrence.refresh_from_db()
-        self.assertEqual(occurrence.determination, new_taxon)
-        identification = Identification.objects.get(pk=response.json()["id"])
-        self.assertEqual(identification.comment, comment)
-
-
 class TestMovingSourceImages(TestCase):
     previous_subdir = "test/old_subdir"
     prev_sub_subdir_1 = previous_subdir + "/2022"
@@ -1396,6 +1948,86 @@ class TestProjectRequiredOnListEndpoints(APITestCase):
                 self.assertEqual(response.status_code, status.HTTP_200_OK, path)
 
 
+class TestProjectScopingOnListEndpoints(APITestCase):
+    """Every list endpoint that requires a project_id must also filter its results by it.
+
+    Requiring the parameter without applying it accepts the request but mixes in other
+    projects' rows and counts the whole table, which the status-code tests above cannot
+    see. Expected rows resolve through each model's ``get_project_accessor()``. See #1390.
+    """
+
+    def setUp(self) -> None:
+        self.project_a, deployment_a = setup_test_project(reuse=False)
+        self.project_b, deployment_b = setup_test_project(reuse=False)
+        for project, deployment in [
+            (self.project_a, deployment_a),
+            (self.project_b, deployment_b),
+        ]:
+            create_captures(deployment=deployment)
+            create_taxa(project=project)
+            create_occurrences(deployment=deployment, num=5)
+        self.user = User.objects.create_user(email="scopingtestuser@insectai.org", is_staff=True)  # type: ignore
+        self.client.force_authenticate(user=self.user)
+        return super().setUp()
+
+    def test_list_results_are_scoped_to_requested_project(self):
+        endpoints: list[tuple[str, type[models.Model]]] = [
+            ("/api/v2/captures/", SourceImage),
+            ("/api/v2/detections/", Detection),
+            ("/api/v2/occurrences/", Occurrence),
+            ("/api/v2/classifications/", Classification),
+        ]
+
+        for path, model in endpoints:
+            accessor = model.get_project_accessor()
+            assert accessor, f"{model.__name__} has no project accessor"
+            for project in [self.project_a, self.project_b]:
+                with self.subTest(path=path, project=project.pk):
+                    expected_ids = set(model.objects.filter(**{accessor: project}).values_list("id", flat=True))
+                    other_ids = set(model.objects.exclude(**{accessor: project}).values_list("id", flat=True))
+                    # Both projects must have rows, otherwise the scoping
+                    # assertions below would pass vacuously.
+                    self.assertTrue(expected_ids, f"No {model.__name__} rows in the requested project")
+                    self.assertTrue(other_ids, f"No {model.__name__} rows outside the requested project")
+
+                    response = self.client.get(f"{path}?project_id={project.pk}&limit=200")
+                    self.assertEqual(response.status_code, status.HTTP_200_OK, path)
+                    data = response.json()
+
+                    returned_ids = {result["id"] for result in data["results"]}
+                    leaked_ids = returned_ids & other_ids
+                    self.assertFalse(
+                        leaked_ids,
+                        f"{path} returned rows from other projects: {sorted(leaked_ids)}",
+                    )
+                    # Exact equality, not a subset: a subset check passes when the
+                    # response silently omits rows that belong to the project. The
+                    # fixtures are far smaller than the requested page size, so every
+                    # expected row must appear.
+                    self.assertSetEqual(returned_ids, expected_ids, path)
+                    self.assertEqual(
+                        data["count"],
+                        len(expected_ids),
+                        f"{path} count spans more than the requested project",
+                    )
+
+    def test_detail_route_rejects_a_project_it_does_not_belong_to(self):
+        """A detail request naming the wrong project returns 404 rather than the object.
+
+        Scoping lives in ``get_queryset()``, which every action reads, so it reaches detail
+        routes too, matching occurrences and classifications. See #1390.
+        """
+        detection = Detection.objects.filter(source_image__project=self.project_a).first()
+        assert detection, "fixture produced no detections in the first project"
+
+        same_project = self.client.get(f"/api/v2/detections/{detection.pk}/?project_id={self.project_a.pk}")
+        self.assertEqual(same_project.status_code, status.HTTP_200_OK)
+        self.assertEqual(same_project.json()["id"], detection.pk)
+
+        other_project = self.client.get(f"/api/v2/detections/{detection.pk}/?project_id={self.project_b.pk}")
+        self.assertEqual(other_project.status_code, status.HTTP_404_NOT_FOUND)
+
+
 class TestCapturesProcessedFilter(APITestCase):
     """
     The captures list distinguishes two related filters:
@@ -1448,6 +2080,245 @@ class TestCapturesProcessedFilter(APITestCase):
         self.assertEqual(self._count("&has_detections=false"), 2)
 
 
+def list_with_query_count(client, url: str) -> tuple[list[dict], int]:
+    """Return a list endpoint's rows and how many queries the request made, with the query cache off."""
+    from cachalot.api import cachalot_disabled
+    from django.test.utils import CaptureQueriesContext
+
+    with cachalot_disabled(), CaptureQueriesContext(connection) as queries:
+        response = client.get(url)
+    assert response.status_code == status.HTTP_200_OK, response.content
+    return response.json()["results"], len(queries)
+
+
+class TestCapturesStationAndDateFilters(APITestCase):
+    """
+    The captures list filters by the station's device type (``deployment__device``),
+    by its research site (``deployment__research_site``) and by capture date
+    (``date_start`` / ``date_end``, both inclusive, in the station's local time).
+
+    Fixture: station A (device A, site A) has captures at 2024-06-01 23:30 and
+    2024-06-02 00:30; station B (device B, no site) has one at 2024-06-03 22:00.
+    """
+
+    def setUp(self) -> None:
+        self.project, deployment_a = setup_test_project(reuse=False)
+        self.device_a = Device.objects.create(name="Device A", project=self.project)
+        self.device_b = Device.objects.create(name="Device B", project=self.project)
+        self.unused_device = Device.objects.create(name="Unused device", project=self.project)
+        self.site_a = Site.objects.create(name="Site A", project=self.project)
+        self.unused_site = Site.objects.create(name="Unused site", project=self.project)
+        deployment_a.device = self.device_a
+        deployment_a.research_site = self.site_a
+        deployment_a.save()
+        deployment_b = Deployment.objects.create(
+            name="Station B", project=self.project, device=self.device_b, data_source=deployment_a.data_source
+        )
+        for deployment, timestamp in [
+            (deployment_a, datetime.datetime(2024, 6, 1, 23, 30)),
+            (deployment_a, datetime.datetime(2024, 6, 2, 0, 30)),
+            (deployment_b, datetime.datetime(2024, 6, 3, 22, 0)),
+        ]:
+            SourceImage.objects.create(deployment=deployment, timestamp=timestamp, path=f"{timestamp:%Y%m%d%H%M}.jpg")
+        self.user = User.objects.create_user(email="device-date-filter@insectai.org", is_staff=True)  # type: ignore
+        self.client.force_authenticate(user=self.user)
+        self.list_url = f"/api/v2/captures/?project_id={self.project.pk}"
+        return super().setUp()
+
+    def _get(self, query: str):
+        return self.client.get(f"{self.list_url}{query}")
+
+    def _count(self, query: str) -> int:
+        response = self._get(query)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        return response.json()["count"]
+
+    def test_device_filter(self):
+        self.assertEqual(self._count(f"&deployment__device={self.device_a.pk}"), 2)
+        self.assertEqual(self._count(f"&deployment__device={self.device_b.pk}"), 1)
+        self.assertEqual(self._count(f"&deployment__device={self.unused_device.pk}"), 0)
+        self.assertEqual(self._get("&deployment__device=abc").status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_filter_choices_list_what_the_stations_use(self):
+        """
+        The device and site filter choices are the records the project's stations use, whoever
+        owns them (legacy stations use records with no project or another project's), and only
+        their names. Records no station of this project uses are left out.
+        """
+        shared_device = Device.objects.create(name="Shared device", project=None)
+        Deployment.objects.filter(project=self.project, device=self.device_b).update(device=shared_device)
+        other_project, other_station = setup_test_project(reuse=False)
+        borrowed_device = Device.objects.create(name="Borrowed device", project=other_project)
+        Deployment.objects.create(name="Station C", project=self.project, device=borrowed_device)
+        other_station.device = Device.objects.create(name="Other project's device", project=other_project)
+        other_station.save()
+
+        def choices(collection: str) -> list[dict]:
+            response = self.client.get(f"/api/v2/deployments/{collection}/choices/?project_id={self.project.pk}")
+            self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+            return response.json()["results"]
+
+        devices = {row["name"] for row in choices("devices")}
+        self.assertTrue({"Device A", "Shared device", "Borrowed device"} <= devices, devices)
+        self.assertFalse({"Device B", "Unused device", "Other project's device"} & devices, devices)
+        sites = choices("sites")
+        self.assertIn("Site A", {row["name"] for row in sites})
+        self.assertNotIn("Unused site", {row["name"] for row in sites})
+        self.assertEqual(set(sites[0]), {"id", "name", "details", "user_permissions"})
+
+    def test_filter_choices_require_a_visible_project(self):
+        """A missing project is a 400; an unknown project, or a draft one the user cannot see, is a 404."""
+        url = "/api/v2/deployments/devices/choices/"
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get(f"{url}?project_id=999999").status_code, status.HTTP_404_NOT_FOUND)
+        Project.objects.filter(pk=self.project.pk).update(draft=True)
+        self.client.force_authenticate(user=None)
+        response = self.client.get(f"{url}?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_rows_name_device_and_site_without_extra_queries(self):
+        rows, queries_with = list_with_query_count(self.client, self.list_url)
+        station_a_rows = [r for r in rows if r["deployment"]["device"]["name"] == "Device A"]
+        self.assertEqual(len(station_a_rows), 2)
+        self.assertEqual(station_a_rows[0]["deployment"]["research_site"]["name"], "Site A")
+
+        Deployment.objects.filter(project=self.project).update(device=None, research_site=None)
+        rows, queries_without = list_with_query_count(self.client, self.list_url)
+        self.assertIsNone(rows[0]["deployment"]["device"])
+        self.assertEqual(queries_with, queries_without)
+
+    def test_research_site_filter(self):
+        self.assertEqual(self._count(f"&deployment__research_site={self.site_a.pk}"), 2)
+        self.assertEqual(self._count(f"&deployment__research_site={self.unused_site.pk}"), 0)
+        self.assertEqual(self._get("&deployment__research_site=abc").status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_date_range_filter_includes_both_end_dates(self):
+        # The end date includes captures up to midnight; the start date excludes the evening before.
+        self.assertEqual(self._count("&date_end=2024-06-01"), 1)
+        self.assertEqual(self._count("&date_start=2024-06-02"), 2)
+        self.assertEqual(self._count("&date_start=2024-06-02&date_end=2024-06-02"), 1)
+        self.assertEqual(self._count("&date_start=2025-01-01"), 0)
+
+    def test_date_range_filter_rejects_invalid_dates(self):
+        self.assertEqual(self._get("&date_start=not-a-date").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            self._get("&date_start=2024-06-03&date_end=2024-06-01").status_code, status.HTTP_400_BAD_REQUEST
+        )
+
+
+class TestSessionsStationAndDateFilters(APITestCase):
+    """
+    The sessions list filters by the station's device type and research site, and by
+    date range. A session matches the date it starts on, so each night belongs to one
+    date and adjacent ranges never share a session.
+
+    Fixture: station A (device A, site A) has a session from 2024-06-01 21:00 to
+    2024-06-02 04:00. Station B (device B) has one on 2024-06-03 22:00-23:00 and one
+    starting 2024-06-05 21:00 with no end.
+    """
+
+    def setUp(self) -> None:
+        self.project, deployment_a = setup_test_project(reuse=False)
+        self.device_a = Device.objects.create(name="Device A", project=self.project)
+        self.device_b = Device.objects.create(name="Device B", project=self.project)
+        self.site_a = Site.objects.create(name="Site A", project=self.project)
+        deployment_a.device = self.device_a
+        deployment_a.research_site = self.site_a
+        deployment_a.save()
+        deployment_b = Deployment.objects.create(
+            name="Station B", project=self.project, device=self.device_b, data_source=deployment_a.data_source
+        )
+        for deployment, start, end in [
+            (deployment_a, datetime.datetime(2024, 6, 1, 21, 0), datetime.datetime(2024, 6, 2, 4, 0)),
+            (deployment_b, datetime.datetime(2024, 6, 3, 22, 0), datetime.datetime(2024, 6, 3, 23, 0)),
+            (deployment_b, datetime.datetime(2024, 6, 5, 21, 0), None),
+        ]:
+            Event.objects.create(deployment=deployment, project=self.project, start=start, end=end)
+        self.user = User.objects.create_user(email="session-filters@insectai.org", is_staff=True)  # type: ignore
+        self.client.force_authenticate(user=self.user)
+        self.list_url = f"/api/v2/events/?project_id={self.project.pk}"
+        return super().setUp()
+
+    def _get(self, query: str):
+        return self.client.get(f"{self.list_url}{query}")
+
+    def _count(self, query: str) -> int:
+        response = self._get(query)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        return response.json()["count"]
+
+    def test_device_and_site_filters(self):
+        self.assertEqual(self._count(f"&deployment__device={self.device_a.pk}"), 1)
+        self.assertEqual(self._count(f"&deployment__device={self.device_b.pk}"), 2)
+        self.assertEqual(self._count(f"&deployment__research_site={self.site_a.pk}"), 1)
+        self.assertEqual(self._get("&deployment__device=abc").status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_rows_name_device_and_site_without_extra_queries(self):
+        rows, queries_with = list_with_query_count(self.client, self.list_url)
+        names = sorted(
+            (r["deployment"]["device"]["name"], (r["deployment"]["research_site"] or {}).get("name")) for r in rows
+        )
+        self.assertEqual(names, [("Device A", "Site A"), ("Device B", None), ("Device B", None)])
+
+        Deployment.objects.filter(project=self.project).update(device=None, research_site=None)
+        rows, queries_without = list_with_query_count(self.client, self.list_url)
+        self.assertIsNone(rows[0]["deployment"]["device"])
+        self.assertEqual(queries_with, queries_without)
+
+    def test_date_range_matches_sessions_by_start_date(self):
+        # The overnight session belongs to the date it started on, not the date it ended on.
+        self.assertEqual(self._count("&date_start=2024-06-01&date_end=2024-06-01"), 1)
+        self.assertEqual(self._count("&date_start=2024-06-02&date_end=2024-06-02"), 0)
+        self.assertEqual(self._count("&date_start=2024-06-03"), 2)
+        self.assertEqual(self._count("&date_end=2024-06-03"), 2)
+        self.assertEqual(self._count("&date_start=2024-06-05&date_end=2024-06-05"), 1)
+
+    def test_date_range_rejects_invalid_dates(self):
+        self.assertEqual(self._get("&date_end=not-a-date").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            self._get("&date_start=2024-06-03&date_end=2024-06-01").status_code, status.HTTP_400_BAD_REQUEST
+        )
+
+
+class TestSessionDetailStationDeviceAndSite(APITestCase):
+    """The session detail names its station's device type and research site, or null when unset."""
+
+    def setUp(self) -> None:
+        self.project, self.deployment = setup_test_project(reuse=False)
+        create_captures(self.deployment, num_nights=1, images_per_night=2)
+        self.user = User.objects.create_user(email="session-station@insectai.org", is_staff=True)  # type: ignore
+        self.client.force_authenticate(user=self.user)
+        return super().setUp()
+
+    def _station(self) -> tuple[dict, int]:
+        """Return the session detail's station and the number of queries the request made."""
+        from cachalot.api import cachalot_disabled
+        from django.test.utils import CaptureQueriesContext
+
+        event = self.deployment.events.get()
+        with cachalot_disabled(), CaptureQueriesContext(connection) as queries:
+            response = self.client.get(f"/api/v2/events/{event.pk}/?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.json()["deployment"], len(queries)
+
+    def test_device_and_site_on_session_detail(self):
+        self.deployment.device = None
+        self.deployment.research_site = None
+        self.deployment.save()
+        station, queries_without = self._station()
+        self.assertIsNone(station["device"])
+        self.assertIsNone(station["research_site"])
+
+        self.deployment.device = Device.objects.create(name="Device A", project=self.project)
+        self.deployment.research_site = Site.objects.create(name="Site A", project=self.project)
+        self.deployment.save()
+        station, queries_with = self._station()
+        self.assertEqual(station["device"]["name"], "Device A")
+        self.assertEqual(station["research_site"]["name"], "Site A")
+        # Device and site come from joins on the session query, not extra queries.
+        self.assertEqual(queries_with, queries_without)
+
+
 class TestCapturesLastProcessed(APITestCase):
     """
     The captures list annotates and can order by ``last_processed`` — the most
@@ -1492,6 +2363,30 @@ class TestProjectOwnerAutoAssignment(APITestCase):
         self.client.post(project_endpoint, request)
         project = Project.objects.filter(name=request["name"]).first()
         self.assertEqual(self.user_1.id, project.owner.id)
+
+
+class TestProjectListSearch(APITestCase):
+    """The project list `search` parameter matches name and description, and never reveals drafts."""
+
+    endpoint = "/api/v2/projects/"
+
+    @classmethod
+    def setUpTestData(cls) -> None:
+        cls.owner = User.objects.create_user(email="search-owner@insectai.org")
+        cls.moth_project = Project.objects.create(name="Moths of Quebec", owner=cls.owner)
+        cls.beetle_project = Project.objects.create(
+            name="Field station", description="Night beetle survey", owner=cls.owner
+        )
+        cls.draft_project = Project.objects.create(name="Draft moths", owner=cls.owner, draft=True)
+
+    def _search(self, term: str) -> set[int]:
+        response = self.client.get(self.endpoint, {"search": term})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return {row["id"] for row in response.json()["results"]}
+
+    def test_search_matches_name_and_description(self):
+        self.assertEqual(self._search("moths"), {self.moth_project.pk})
+        self.assertEqual(self._search("beetle"), {self.beetle_project.pk})
 
 
 class TestProjectPermissions(APITestCase):
@@ -1805,6 +2700,7 @@ class TestRolePermissions(APITestCase):
         self._assign_roles()
         capture_id = self.project.occurrences.first().detections.first().source_image.pk
         occurrence_id = self.project.occurrences.first().pk
+        taxon_id = self.project.occurrences.first().determination_id
         endpoints = {
             "collection": "/api/v2/captures/collections/",
             "site": "/api/v2/deployments/sites/",
@@ -1839,7 +2735,7 @@ class TestRolePermissions(APITestCase):
             "device": {"description": "New Device", "name": "Device 1", "project": self.project.pk},
             "storage": {"name": "New Storage", "project": self.project.pk, "bucket": "test-bucket"},
             "job": {"delay": "1", "name": "Test Job", "project_id": self.project.pk},
-            "identification": {"occurrence_id": occurrence_id, "taxon_id": "5", "comment": "Identifier comment"},
+            "identification": {"occurrence_id": occurrence_id, "taxon_id": taxon_id, "comment": "Identifier comment"},
             "project": {"name": "New Project", "description": "This is a test project."},
         }
 
@@ -2185,6 +3081,179 @@ class TestDeploymentSyncCreatesEvents(TestCase):
             "Deployment events_count should reflect updated event count",
         )
         logger.info(f"Initial events count: {initial_events_count}, Updated events count: {updated_events.count()}")
+
+
+class TestDeploymentSyncAll(APITestCase):
+    """
+    The bulk "Sync all" endpoint enqueues one sync job per connected station and
+    is gated by the same sync permission the per-row action enforces.
+
+    Pins three guarantees: the ``data_source_connected`` flag the frontend reads,
+    the permission matrix (a ``detail=False`` action must check permissions
+    itself), and that only stations with a storage source get a job.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+
+        self.project = Project.objects.create(name="Sync All Project", description="Sync-all tests")
+        create_roles_for_project(self.project)
+
+        self.superuser = User.objects.create_superuser(email="super-syncall@insectai.org", password="password123")
+        self.pm_user = User.objects.create_user(email="pm-syncall@insectai.org", password="password123")
+        self.ml_user = User.objects.create_user(email="ml-syncall@insectai.org", password="password123")
+        self.researcher = User.objects.create_user(email="researcher-syncall@insectai.org", password="password123")
+        self.identifier = User.objects.create_user(email="identifier-syncall@insectai.org", password="password123")
+        self.basic_user = User.objects.create_user(email="basic-syncall@insectai.org", password="password123")
+        self.outsider = User.objects.create_user(email="outsider-syncall@insectai.org", password="password123")
+        ProjectManager.assign_user(self.pm_user, self.project)
+        MLDataManager.assign_user(self.ml_user, self.project)
+        Researcher.assign_user(self.researcher, self.project)
+        Identifier.assign_user(self.identifier, self.project)
+        BasicMember.assign_user(self.basic_user, self.project)
+
+        source = S3StorageSource.objects.create(
+            name="Sync All Source",
+            bucket="test-bucket",
+            access_key="fake-access-key",
+            secret_key="fake-secret-key",
+            project=self.project,
+        )
+        self.connected = Deployment.objects.create(name="Connected", project=self.project, data_source=source)
+        self.unconnected = Deployment.objects.create(name="Unconnected", project=self.project)
+
+        # Keep the endpoint tests off the broker: assert the job rows and enqueue
+        # calls, not real Celery dispatch.
+        patcher = mock.patch("ami.jobs.models.Job.enqueue")
+        self.mock_enqueue = patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.url = "/api/v2/deployments/sync-all/"
+
+    def test_data_source_connected_field_in_list(self):
+        self.client.force_authenticate(self.superuser)
+        response = self.client.get(f"/api/v2/deployments/?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, 200)
+        flags = {row["id"]: row["data_source_connected"] for row in response.data["results"]}
+        self.assertTrue(flags[self.connected.pk], "Connected station should report data_source_connected=True")
+        self.assertFalse(flags[self.unconnected.pk], "Unconnected station should report data_source_connected=False")
+
+    def test_requires_project_id(self):
+        self.client.force_authenticate(self.superuser)
+        response = self.client.post(self.url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_permission_matrix(self):
+        # Sync is allowed for MLDataManager and ProjectManager (and superusers),
+        # not for Researcher, Identifier, BasicMember, or non-members.
+        matrix = [
+            ("superuser", self.superuser, status.HTTP_200_OK),
+            ("ProjectManager", self.pm_user, status.HTTP_200_OK),
+            ("MLDataManager", self.ml_user, status.HTTP_200_OK),
+            ("Researcher", self.researcher, status.HTTP_403_FORBIDDEN),
+            ("Identifier", self.identifier, status.HTTP_403_FORBIDDEN),
+            ("BasicMember", self.basic_user, status.HTTP_403_FORBIDDEN),
+            ("outsider", self.outsider, status.HTTP_403_FORBIDDEN),
+        ]
+        for role_name, user, expected in matrix:
+            with self.subTest(role=role_name):
+                self.client.force_authenticate(user)
+                response = self.client.post(f"{self.url}?project_id={self.project.pk}")
+                self.assertEqual(response.status_code, expected, f"{role_name} got {response.status_code}")
+
+    def test_anonymous_denied(self):
+        self.client.force_authenticate(None)
+        response = self.client.post(f"{self.url}?project_id={self.project.pk}")
+        self.assertIn(response.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+    def test_enqueues_one_job_per_connected_station(self):
+        from ami.jobs.models import DataStorageSyncJob
+
+        self.client.force_authenticate(self.pm_user)
+        response = self.client.post(f"{self.url}?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["queued"], 1)
+        self.assertEqual(len(response.data["job_ids"]), 1)
+        self.assertEqual(self.mock_enqueue.call_count, 1, "One job should be enqueued")
+
+        jobs = Job.objects.filter(project=self.project, job_type_key=DataStorageSyncJob.key)
+        self.assertEqual(jobs.count(), 1, "Exactly one sync job, for the connected station")
+        self.assertEqual(jobs.first().deployment_id, self.connected.pk, "Unconnected station must be skipped")
+
+    def test_per_row_sync_permission_matrix(self):
+        # The per-row POST /deployments/{id}/sync/ action enforces the same
+        # sync_deployment permission as the bulk endpoint. This pins that the
+        # newly-granted MLDataManager role can start a sync and that roles
+        # without the permission are refused (403), so the per-row and bulk
+        # paths cannot silently diverge on who may sync.
+        url = f"/api/v2/deployments/{self.connected.pk}/sync/"
+        matrix = [
+            ("superuser", self.superuser, status.HTTP_200_OK),
+            ("ProjectManager", self.pm_user, status.HTTP_200_OK),
+            ("MLDataManager", self.ml_user, status.HTTP_200_OK),
+            ("Researcher", self.researcher, status.HTTP_403_FORBIDDEN),
+            ("Identifier", self.identifier, status.HTTP_403_FORBIDDEN),
+            ("BasicMember", self.basic_user, status.HTTP_403_FORBIDDEN),
+            ("outsider", self.outsider, status.HTTP_403_FORBIDDEN),
+        ]
+        for role_name, user, expected in matrix:
+            with self.subTest(role=role_name):
+                self.client.force_authenticate(user)
+                response = self.client.post(url)
+                self.assertEqual(response.status_code, expected, f"{role_name} got {response.status_code}")
+
+
+class TestSyncDeploymentBackfillMigration(APITestCase):
+    """The 0095 backfill grants OBJECT-LEVEL sync_deployment to existing projects'
+    MLDataManager groups, not just a global group permission.
+
+    A global-only grant (``group.permissions.add``) would leave ``get_perms`` and
+    ``has_perm(perm, project)`` — the checks the endpoint and UI actually use —
+    returning False, so the backfill would silently no-op for existing projects.
+    This pins the object-level path.
+    """
+
+    def test_backfill_grants_object_level_sync_to_mldatamanager(self):
+        import importlib
+        from unittest import mock
+
+        from django.apps import apps as global_apps
+        from django.contrib.auth.models import Group
+
+        project = Project.objects.create(name="Sync Backfill Project")
+        create_roles_for_project(project)
+        ml_user = User.objects.create_user(email="ml-backfill@insectai.org", password="password123")
+        MLDataManager.assign_user(ml_user, project)
+        source = S3StorageSource.objects.create(
+            name="Backfill Source",
+            bucket="test-bucket",
+            access_key="fake-access-key",
+            secret_key="fake-secret-key",
+            project=project,
+        )
+        Deployment.objects.create(name="Backfill Station", project=project, data_source=source)
+
+        mldm_group = Group.objects.get(name=f"{project.pk}_{project.name}_MLDataManager")
+
+        # Simulate a project created before MLDataManager gained the permission:
+        # strip the object-level grant so the sync endpoint is denied.
+        remove_perm("sync_deployment", mldm_group, project)
+        self.assertNotIn("sync_deployment", get_perms(mldm_group, project))
+
+        self.client.force_authenticate(ml_user)
+        denied = self.client.post(f"/api/v2/deployments/sync-all/?project_id={project.pk}")
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Run the backfill and confirm it restores the object-level permission
+        # (a global-only grant would leave get_perms unchanged and the POST 403).
+        migration = importlib.import_module("ami.main.migrations.0095_grant_sync_deployment_to_mldatamanager")
+        migration.grant_sync_to_mldatamanager(global_apps, None)
+
+        self.assertIn("sync_deployment", get_perms(mldm_group, project))
+        with mock.patch("ami.jobs.models.Job.enqueue"):
+            granted = self.client.post(f"/api/v2/deployments/sync-all/?project_id={project.pk}")
+        self.assertEqual(granted.status_code, status.HTTP_200_OK)
 
 
 class TestFineGrainedJobRunPermission(APITestCase):
@@ -3160,7 +4229,7 @@ class TestOccurrenceDetailQueryCount(APITestCase):
 
 
 class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):
-    """Helpers in `models_future/occurrence.py` must handle empty prefetch caches gracefully.
+    """Helpers in `models_future/occurrences.py` must handle empty prefetch caches gracefully.
 
     `.valid()` excludes zero-detection occurrences from the list endpoint, but
     helpers can still be called on objects whose detections were deleted, or in
@@ -3175,7 +4244,7 @@ class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):
 
     def _empty_occurrence(self) -> "Occurrence":
         """An occurrence with prefetch caches populated but all relations empty."""
-        from ami.main.models_future.occurrence import prefetch_detections_for_list
+        from ami.main.models_future.occurrences import prefetch_detections_for_list
 
         occurrence = (
             Occurrence.objects.filter(project=self.project)
@@ -3194,7 +4263,7 @@ class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):
         )
 
     def test_helpers_return_safe_defaults_on_empty(self):
-        from ami.main.models_future.occurrence import (
+        from ami.main.models_future.occurrences import (
             best_identification_from_prefetch,
             best_prediction_from_prefetch,
             detection_image_urls_from_prefetch,
@@ -3208,7 +4277,7 @@ class TestOccurrencePrefetchHelpersEdgeCases(APITestCase):
 
     def test_helpers_raise_when_prefetch_missing(self):
         """Strict contract: missing prefetch must raise, not silently slow-path."""
-        from ami.main.models_future.occurrence import (
+        from ami.main.models_future.occurrences import (
             best_identification_from_prefetch,
             best_prediction_from_prefetch,
             detection_image_urls_from_prefetch,
@@ -3362,6 +4431,103 @@ class TestTaxonListQueryCount(APITestCase):
         large = self._list_query_count(limit=25)
         print(f"\n[AUDIT] Taxon list: limit=5 -> {small}q, limit=25 -> {large}q")
         self.assertLessEqual(large, small + 5, f"Taxon list scaling: {small} -> {large} (likely N+1)")
+
+    def _list_query_count_with_examples(self, limit: int) -> int:
+        from django.core.cache import caches
+        from django.test.utils import CaptureQueriesContext
+
+        url = f"/api/v2/taxa/?project_id={self.project.pk}&limit={limit}&with_example_occurrences=true"
+        caches["default"].clear()
+        with CaptureQueriesContext(connection) as ctx:
+            res = self.client.get(url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        return len(ctx.captured_queries)
+
+    def test_example_hydration_does_not_scale_with_page_size(self):
+        # Hydrating the example thumbnails must be one batched query for the whole page,
+        # not one per row — the query count must not grow with page size (#1320).
+        small = self._list_query_count_with_examples(limit=5)
+        large = self._list_query_count_with_examples(limit=25)
+        print(f"\n[AUDIT] Taxon list w/ examples: limit=5 -> {small}q, limit=25 -> {large}q")
+        self.assertLessEqual(large, small + 5, f"Example hydration scaling: {small} -> {large} (likely N+1)")
+
+    def test_example_subqueries_stripped_from_pagination_count(self):
+        # The pagination COUNT must not carry the example correlated subqueries — in
+        # particular the best-unverified NOT EXISTS anti-join over main_identification —
+        # or the COUNT would evaluate them for every taxon in the project, not just the
+        # page (TagInverseFilter's .distinct() would otherwise pull them in). See
+        # TaxonPagination.get_count.
+        from django.core.cache import caches
+        from django.test.utils import CaptureQueriesContext
+
+        url = f"/api/v2/taxa/?project_id={self.project.pk}&limit=5&with_example_occurrences=true"
+        caches["default"].clear()
+        with CaptureQueriesContext(connection) as ctx:
+            res = self.client.get(url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        count_sqls = [q["sql"] for q in ctx.captured_queries if q["sql"].lower().startswith("select count(")]
+        self.assertTrue(count_sqls, "expected a pagination COUNT query")
+        for sql in count_sqls:
+            self.assertNotIn("main_identification", sql.lower(), "example subqueries leaked into the COUNT")
+
+
+@override_settings(CACHALOT_ENABLED=False)
+class TestTaxaListListQueryCount(APITestCase):
+    """Guard against N+1 regressions in TaxaListViewSet.list.
+
+    TaxaListSerializer resolved the active project and the requesting member's
+    project permissions once per row instead of once per request
+    (get_projects, get_permissions -> add_m2m_object_permissions). Query count
+    must stay flat as the number of taxa lists returned grows. Uses a project
+    member (not a superuser) because the superuser branch of
+    add_m2m_object_permissions skips the guardian lookup entirely.
+    """
+
+    def setUp(self):
+        self.owner = User.objects.create_user(email="taxalist-qcount-owner@insectai.org")
+        self.member = User.objects.create_user(email="taxalist-qcount-member@insectai.org")
+        self.taxon = Taxon.objects.create(name="Query Count Taxon", rank=TaxonRank.SPECIES.name)
+        self.client.force_authenticate(self.member)
+
+    def _make_project_with_lists(self, name: str, count: int) -> Project:
+        project = Project.objects.create(name=name, owner=self.owner)
+        project.members.add(self.member)
+        for i in range(count):
+            taxa_list = TaxaList.objects.create(name=f"{name} List {i}")
+            taxa_list.projects.add(project)
+            taxa_list.taxa.add(self.taxon)
+        return project
+
+    def _list_query_count(self, project: Project, expected_rows: int) -> int:
+        from django.core.cache import caches
+
+        url = f"/api/v2/taxa/lists/?project_id={project.pk}&limit=25"
+        caches["default"].clear()
+        with CaptureQueriesContext(connection) as ctx:
+            res = self.client.get(url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res.data["results"]), expected_rows)
+        return len(ctx.captured_queries)
+
+    def test_list_query_count_does_not_scale_with_row_count(self):
+        # Each measurement targets its own project, so cachalot's per-query
+        # cache (keyed on SQL text + params, not row counts) can't serve one
+        # measurement's result to the other and mask a real regression: every
+        # project_id is queried exactly once across the whole test.
+        small_project = self._make_project_with_lists("Small", 3)
+        large_project = self._make_project_with_lists("Large", 10)
+
+        # Warm up process-global caches (ContentType, guardian's content-type
+        # lookups) on a throwaway project first, so neither measurement below
+        # pays a one-time setup cost that the other doesn't.
+        warmup_project = self._make_project_with_lists("Warmup", 1)
+        self._list_query_count(warmup_project, expected_rows=1)
+
+        small = self._list_query_count(small_project, expected_rows=3)
+        large = self._list_query_count(large_project, expected_rows=10)
+
+        print(f"\n[AUDIT] TaxaList list: 3 rows -> {small}q, 10 rows -> {large}q")
+        self.assertEqual(small, large, f"Query count scaled with row count: {small} -> {large} (N+1 regression)")
 
 
 class TestProjectDefaultTaxaFilter(APITestCase):
@@ -4175,6 +5341,75 @@ class TaxaListViewSetPermissionTestCase(TestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
 
+class TaxaListPermissionScopingTestCase(TestCase):
+    """Guard the membership check in add_m2m_object_permissions against the
+    prefetch-based fast path added to fix per-row queries (see #1120).
+
+    The member holds the ProjectManager role, the only role granting
+    update_taxalist/delete_taxalist (ami/users/roles.py) — a plain BasicMember
+    never has those permissions on any project, so the negative-only guards
+    below would pass even if the scoping check were removed entirely.
+    """
+
+    def setUp(self):
+        self.owner = User.objects.create_user(email="scoping-owner@example.com", password="testpass")
+        self.member = User.objects.create_user(email="scoping-member@example.com", password="testpass")
+        self.project = Project.objects.create(name="Scoping Project", owner=self.owner)
+        self.project.members.add(self.member)
+        ProjectManager.assign_user(self.member, self.project)
+        self.client = APIClient()
+
+    def test_prefetched_non_member_list_gets_no_write_permissions(self):
+        """A taxa list outside the active project must still report no update/delete
+        permissions when `instance.projects` was prefetched by the caller, not queried,
+        even though the member holds update/delete_taxalist on the active project."""
+        other_project = Project.objects.create(name="Other Project", owner=self.owner)
+        outside_list = TaxaList.objects.create(name="Outside List")
+        outside_list.projects.add(other_project)
+
+        instance = TaxaList.objects.filter(pk=outside_list.pk).prefetch_related("projects").get()
+        self.assertIn("projects", instance._prefetched_objects_cache)
+
+        data = add_m2m_object_permissions(self.member, instance, self.project, {})
+        self.assertNotIn("update", data["user_permissions"])
+        self.assertNotIn("delete", data["user_permissions"])
+
+    def test_prefetched_member_list_gets_write_permissions(self):
+        """Positive counterpart to the guard above: a list that does belong to
+        the active project reports update/delete for a ProjectManager member,
+        so the negative case isn't just a permission set that's always empty."""
+        member_list = TaxaList.objects.create(name="Member List")
+        member_list.projects.add(self.project)
+
+        instance = TaxaList.objects.filter(pk=member_list.pk).prefetch_related("projects").get()
+        data = add_m2m_object_permissions(self.member, instance, self.project, {})
+        self.assertIn("update", data["user_permissions"])
+        self.assertIn("delete", data["user_permissions"])
+
+    def test_permissions_scoped_to_requested_project_not_other_memberships(self):
+        """A member with write permissions on project A must not see those
+        permissions on a taxa list shared with project B when the request is
+        scoped to project B, where they hold no role, even though the same
+        list belongs to both."""
+        project_b = Project.objects.create(name="Project B", owner=self.owner)
+        shared_list = TaxaList.objects.create(name="Shared List")
+        shared_list.projects.add(self.project, project_b)
+
+        self.client.force_authenticate(self.member)
+
+        response_a = self.client.get(f"/api/v2/taxa/lists/?project_id={self.project.pk}")
+        self.assertEqual(response_a.status_code, status.HTTP_200_OK)
+        row_a = next(r for r in response_a.data["results"] if r["id"] == shared_list.pk)
+        self.assertIn("update", row_a["user_permissions"])
+        self.assertIn("delete", row_a["user_permissions"])
+
+        response_b = self.client.get(f"/api/v2/taxa/lists/?project_id={project_b.pk}")
+        self.assertEqual(response_b.status_code, status.HTTP_200_OK)
+        row_b = next(r for r in response_b.data["results"] if r["id"] == shared_list.pk)
+        self.assertNotIn("update", row_b["user_permissions"])
+        self.assertNotIn("delete", row_b["user_permissions"])
+
+
 class TaxaListTaxonAPITestCase(TestCase):
     """Test TaxaList taxa management operations via API."""
 
@@ -4824,37 +6059,37 @@ class TestLcaRankBetween(TestCase):
     )
 
     def test_identical_taxa_lca_is_self_rank(self):
-        from ami.main.models_future.occurrence import lca_rank_between
+        from ami.main.models_future.occurrences import lca_rank_between
 
         rank = lca_rank_between(self.SPECIES_NOCTUA_PRONUBA, self.SPECIES_NOCTUA_PRONUBA)
         self.assertEqual(rank, TaxonRank.SPECIES)
 
     def test_sister_species_share_genus(self):
-        from ami.main.models_future.occurrence import lca_rank_between
+        from ami.main.models_future.occurrences import lca_rank_between
 
         rank = lca_rank_between(self.SPECIES_NOCTUA_PRONUBA, self.SPECIES_NOCTUA_FIMBRIATA)
         self.assertEqual(rank, TaxonRank.GENUS)
 
     def test_genus_vs_species_in_same_genus(self):
-        from ami.main.models_future.occurrence import lca_rank_between
+        from ami.main.models_future.occurrences import lca_rank_between
 
         rank = lca_rank_between(self.GENUS_NOCTUA, self.SPECIES_NOCTUA_PRONUBA)
         self.assertEqual(rank, TaxonRank.GENUS)
 
     def test_different_family_same_order(self):
-        from ami.main.models_future.occurrence import lca_rank_between
+        from ami.main.models_future.occurrences import lca_rank_between
 
         rank = lca_rank_between(self.SPECIES_NOCTUA_PRONUBA, self.SPECIES_DIFFERENT_FAMILY)
         self.assertEqual(rank, TaxonRank.ORDER)
 
     def test_different_order_same_kingdom(self):
-        from ami.main.models_future.occurrence import lca_rank_between
+        from ami.main.models_future.occurrences import lca_rank_between
 
         rank = lca_rank_between(self.SPECIES_NOCTUA_PRONUBA, self.SPECIES_DIFFERENT_ORDER)
         self.assertEqual(rank, TaxonRank.KINGDOM)
 
     def test_no_shared_ancestor_returns_none(self):
-        from ami.main.models_future.occurrence import lca_rank_between
+        from ami.main.models_future.occurrences import lca_rank_between
 
         rootless = (501, "SPECIES", [])
         rank = lca_rank_between(rootless, self.SPECIES_NOCTUA_PRONUBA)
@@ -4865,7 +6100,7 @@ class TestLcaRankBetween(TestCase):
         so without explicit exclusion `UNKNOWN >= ORDER` would be True and a
         shared UNKNOWN ancestor would wrongly count as under-order agreement.
         """
-        from ami.main.models_future.occurrence import lca_rank_between
+        from ami.main.models_future.occurrences import lca_rank_between
 
         # Both chains share a KINGDOM ancestor and an UNKNOWN ancestor; the LCA
         # at a real taxonomic rank is KINGDOM, not UNKNOWN.
@@ -5003,7 +6238,7 @@ class TestModelAgreementForProject(APITestCase):
         return Identification.objects.create(user=self.user, occurrence=occurrence, taxon=taxon)
 
     def test_empty_project_returns_zeros_not_nans(self):
-        from ami.main.models_future.occurrence import model_agreement_for_project
+        from ami.main.models_future.occurrences import model_agreement_for_project
 
         empty_project = Project.objects.create(name="empty")
         result = model_agreement_for_project(Occurrence.objects.filter(project=empty_project))
@@ -5018,7 +6253,7 @@ class TestModelAgreementForProject(APITestCase):
         self.assertIsNone(result["agreed_coarser_rank_pct"])
 
     def test_buckets_canonical_cases(self):
-        from ami.main.models_future.occurrence import model_agreement_for_project
+        from ami.main.models_future.occurrences import model_agreement_for_project
 
         occurrences = list(Occurrence.objects.filter(project=self.project).order_by("pk"))
         self.assertEqual(len(occurrences), 4)
@@ -5042,7 +6277,7 @@ class TestModelAgreementForProject(APITestCase):
     def test_coarsest_rank_threshold_filters_shallow_lcas(self):
         """With coarsest_rank=FAMILY, an ORDER-only LCA pair is excluded."""
         from ami.main.models import TaxonRank
-        from ami.main.models_future.occurrence import model_agreement_for_project
+        from ami.main.models_future.occurrences import model_agreement_for_project
 
         occurrences = list(Occurrence.objects.filter(project=self.project).order_by("pk"))
         # 0: exact (SPECIES) — counts in both
@@ -5066,7 +6301,7 @@ class TestModelAgreementForProject(APITestCase):
         """A comment-only verification (Identification.taxon=None) has a machine
         prediction but no human taxon. It can neither agree nor disagree, so it
         must be excluded from comparable_count, not just from the numerators."""
-        from ami.main.models_future.occurrence import model_agreement_for_project
+        from ami.main.models_future.occurrences import model_agreement_for_project
 
         occurrences = list(Occurrence.objects.filter(project=self.project).order_by("pk"))
         # 0: exact agreement (machine == user)
@@ -5084,6 +6319,28 @@ class TestModelAgreementForProject(APITestCase):
         # 1 exact agreement out of 1 comparable → 100%, not 50%.
         self.assertEqual(result["agreed_exact_count"], 1)
         self.assertAlmostEqual(result["agreed_exact_pct"], 1.0)
+        self.assertAlmostEqual(result["agreed_any_rank_pct"], 1.0)
+
+    def test_confidence_intervals_null_when_nothing_is_comparable(self):
+        """Wilson bounds are null once nothing is comparable, even though every
+        verified occurrence here carries a machine prediction.
+
+        comparable_count falls below verified_with_prediction_count whenever a
+        verification has no taxon, and the intervals key off the former.
+        """
+        from ami.main.models_future.occurrences import model_agreement_for_project
+
+        occurrences = list(Occurrence.objects.filter(project=self.project).order_by("pk"))
+        for occurrence in occurrences[:2]:
+            Identification.objects.create(user=self.user, occurrence=occurrence, taxon=None)
+
+        result = model_agreement_for_project(Occurrence.objects.filter(project=self.project))
+        self.assertEqual(result["verified_with_prediction_count"], 2)
+        self.assertEqual(result["comparable_count"], 0)
+        self.assertIsNone(result["agreed_exact_ci_low"])
+        self.assertIsNone(result["agreed_exact_ci_high"])
+        self.assertIsNone(result["agreed_any_rank_ci_low"])
+        self.assertIsNone(result["agreed_any_rank_ci_high"])
 
 
 class TestOccurrenceStatsViewSet(APITestCase):
@@ -5463,3 +6720,1221 @@ class TestTaxaVerification(APITestCase):
         rows = self._list_by_name(f"{self.list_url}&collection={collection.pk}")
         # 2 verified cardui occurrences, not 3 — the duplicate detection must not double-count.
         self.assertEqual(rows["Vanessa cardui"]["verified_count"], 2)
+
+
+class TestTaxaExampleOccurrence(APITestCase):
+    """Presence-verification Example column (#1320).
+
+    The taxa list can surface, per taxon, one example occurrence to verify (hybrid:
+    best-scoring *unverified* for unverified rows, latest for verified rows) plus the
+    source-occurrence ids behind the Last-seen / Best-score cells. The whole feature is
+    gated behind ``?with_example_occurrences=true`` so the default list keeps its latency
+    budget on the ``?collection=`` (detections-join) path.
+
+    The fixture deliberately decouples score from recency: each test taxon has an
+    early high-scoring occurrence and a late low-scoring one, so "best-scoring" and
+    "latest" resolve to different occurrences and the hybrid dispatch is genuinely pinned.
+    """
+
+    def setUp(self):
+        self.project, self.deployment = setup_test_project(reuse=False)
+        create_taxa(self.project)
+        self.genus = Taxon.objects.get(name="Vanessa")
+        self.cardui = Taxon.objects.get(name="Vanessa cardui")
+        self.itea = Taxon.objects.get(name="Vanessa itea")
+
+        # Don't let the default score threshold drop the low-scoring occurrences.
+        self.project.default_filters_score_threshold = 0.0
+        self.project.save()
+
+        create_captures(deployment=self.deployment, num_nights=1, images_per_night=3)
+        self.images = list(SourceImage.objects.filter(deployment=self.deployment).order_by("timestamp"))
+        self.assertGreaterEqual(len(self.images), 3)
+
+        self.user = User.objects.create_user(email="verifier1320@insectai.org", is_staff=True, is_superuser=True)
+        self.client.force_authenticate(user=self.user)
+
+        # cardui: a VERIFIED taxon whose latest occurrence is NOT its best-scoring one.
+        # Verifying an occurrence overrides its ML determination_score, so we keep the
+        # early/late occurrences unverified (to preserve distinct scores) and mark the
+        # taxon verified via a separate middle occurrence. The example must then resolve
+        # to "latest" (cardui_late_low), not "best-scoring-unverified" (cardui_early_high).
+        self.cardui_early_high = self._make_occurrence(self.cardui, self.images[0], score=0.95)
+        self.cardui_late_low = self._make_occurrence(self.cardui, self.images[2], score=0.70)
+        self.cardui_verified = self._make_occurrence(self.cardui, self.images[1], score=0.80)
+        Identification.objects.create(occurrence=self.cardui_verified, taxon=self.cardui, user=self.user)
+
+        # itea: an UNVERIFIED taxon whose best-scoring occurrence differs from its latest
+        # one, so the example must resolve to "best-scoring unverified", not "latest".
+        self.itea_high_early = self._make_occurrence(self.itea, self.images[0], score=0.95)
+        self.itea_low_late = self._make_occurrence(self.itea, self.images[2], score=0.70)
+
+        self.base_url = f"/api/v2/taxa/?project_id={self.project.pk}&limit=1000"
+
+    def _make_occurrence(self, taxon, source_image, score) -> Occurrence:
+        """Create one occurrence for ``taxon`` on ``source_image`` (which fixes its
+        timestamp) with the given determination score, so score and recency vary
+        independently."""
+        detection = Detection.objects.create(
+            source_image=source_image,
+            timestamp=source_image.timestamp,
+            bbox=[0.1, 0.1, 0.2, 0.2],
+            path=f"detections/ex_{taxon.pk}_{int(score * 100)}.jpg",
+        )
+        detection.classifications.create(taxon=taxon, score=score, timestamp=datetime.datetime.now())
+        return detection.associate_new_occurrence()
+
+    def _rows(self, url):
+        res = self.client.get(url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.content)
+        return {row["name"]: row for row in res.json()["results"]}
+
+    def test_fields_null_without_flag(self):
+        # Default list omits the (potentially expensive) selection — the fields are null.
+        itea = self._rows(self.base_url)["Vanessa itea"]
+        self.assertIsNone(itea["example_occurrence"])
+        self.assertIsNone(itea["best_scoring_occurrence_id"])
+        self.assertIsNone(itea["last_detected_occurrence_id"])
+
+    def test_unverified_row_returns_best_scoring_unverified(self):
+        # Unverified row -> the best-scoring occurrence (fastest clean ID), NOT the latest.
+        row = self._rows(self.base_url + "&with_example_occurrences=true")["Vanessa itea"]
+        example = row["example_occurrence"]
+        self.assertEqual(example["id"], self.itea_high_early.id)
+        self.assertFalse(example["verified"])
+        self.assertAlmostEqual(example["score"], 0.95, places=5)
+        # The nested shape the frontend renders the thumbnail + deep-link from.
+        self.assertEqual(set(example), {"id", "detection_id", "image_url", "score", "verified"})
+        # Pin the dispatch: the example is best-scoring, distinct from the latest occurrence.
+        self.assertEqual(row["best_scoring_occurrence_id"], self.itea_high_early.id)
+        self.assertEqual(row["last_detected_occurrence_id"], self.itea_low_late.id)
+        self.assertNotEqual(example["id"], row["last_detected_occurrence_id"])
+
+    def test_null_score_occurrence_is_never_the_best_example(self):
+        """A NULL determination_score sorts after real scores (Postgres puts NULLs first under
+        DESC), so ``?apply_defaults=false``, which stops filtering NULLs out, still picks the
+        highest real score."""
+        unscored = self._make_occurrence(self.itea, self.images[1], score=0.50)
+        Occurrence.objects.filter(pk=unscored.pk).update(determination_score=None)
+        row = self._rows(self.base_url + "&with_example_occurrences=true&apply_defaults=false")["Vanessa itea"]
+        self.assertEqual(row["best_scoring_occurrence_id"], self.itea_high_early.id)
+        self.assertEqual(row["example_occurrence"]["id"], self.itea_high_early.id)
+
+    def test_unclassified_detection_is_never_the_best_detection(self):
+        """A detection with no classification sorts after classified ones (Postgres puts its
+        NULL score first under DESC), so the example's detection id and image stay the
+        highest-scoring detection."""
+        occurrence = self.itea_high_early
+        scored = occurrence.detections.get()
+        unclassified = Detection.objects.create(
+            source_image=scored.source_image,
+            timestamp=scored.timestamp,
+            bbox=[0.3, 0.3, 0.4, 0.4],
+            path="detections/ex_unclassified.jpg",
+            occurrence=occurrence,
+        )
+        self.assertGreater(unclassified.pk, scored.pk)
+        row = self._rows(self.base_url + "&with_example_occurrences=true")["Vanessa itea"]
+        self.assertEqual(row["example_occurrence"]["detection_id"], scored.pk)
+        self.assertNotIn("ex_unclassified", row["example_occurrence"]["image_url"])
+
+    def test_verified_row_returns_latest(self):
+        # Verified row -> the latest occurrence (is it still showing up?), NOT the
+        # best-scoring-unverified one that an unverified row would surface.
+        row = self._rows(self.base_url + "&with_example_occurrences=true")["Vanessa cardui"]
+        example = row["example_occurrence"]
+        self.assertEqual(example["id"], self.cardui_late_low.id)  # latest by timestamp
+        self.assertNotEqual(example["id"], self.cardui_early_high.id)  # the best-scoring-unverified pick
+        self.assertEqual(row["last_detected_occurrence_id"], self.cardui_late_low.id)
+
+    def test_verified_false_filter_with_examples(self):
+        rows = self._rows(self.base_url + "&verified=false&with_example_occurrences=true")
+        self.assertIn("Vanessa itea", rows)
+        self.assertNotIn("Vanessa cardui", rows)
+        self.assertEqual(rows["Vanessa itea"]["example_occurrence"]["id"], self.itea_high_early.id)
+
+    def test_deployment_filter_scopes_example(self):
+        # A second deployment holds the globally highest-scoring cardui occurrence. When
+        # filtering by the original deployment, the example and both source ids must stay
+        # within that deployment (the subqueries honor occurrence_filters).
+        other_deployment = Deployment.objects.create(project=self.project, name="Other Station 1320")
+        create_captures(deployment=other_deployment, num_nights=1, images_per_night=1)
+        other_image = SourceImage.objects.filter(deployment=other_deployment).first()
+        other = self._make_occurrence(self.cardui, other_image, score=0.99)  # highest score overall
+        Identification.objects.create(occurrence=other, taxon=self.cardui, user=self.user)
+
+        url = f"{self.base_url}&deployment={self.deployment.pk}&with_example_occurrences=true"
+        row = self._rows(url)["Vanessa cardui"]
+        dep1_ids = {self.cardui_early_high.id, self.cardui_late_low.id, self.cardui_verified.id}
+        self.assertIn(row["example_occurrence"]["id"], dep1_ids)
+        self.assertIn(row["best_scoring_occurrence_id"], dep1_ids)
+        self.assertIn(row["last_detected_occurrence_id"], dep1_ids)
+        # The out-of-scope, higher-scoring occurrence must not leak in.
+        self.assertNotEqual(row["best_scoring_occurrence_id"], other.id)
+
+    def test_higher_rank_row_has_no_example(self):
+        # example / best-scoring / last-detected are exact-determination; only verified_count
+        # rolls up to ancestors. A genus row is verified via rollup but has no direct-
+        # determination occurrence, so its example resolves to NULL.
+        url = f"{self.base_url}&include_unobserved=true&with_example_occurrences=true"
+        row = self._rows(url)["Vanessa"]
+        self.assertGreater(row["verified_count"], 0)  # rolled up from cardui
+        self.assertIsNone(row["example_occurrence"])
+        self.assertIsNone(row["best_scoring_occurrence_id"])
+        self.assertIsNone(row["last_detected_occurrence_id"])
+
+    def test_collection_path_example_deduped_and_correct(self):
+        # ?collection= joins detections (fan-out). Give the best-scoring itea occurrence a
+        # second detection; the example must still be that single occurrence, correctly
+        # selected through the double detections join and not inflated to a wrong row.
+        Detection.objects.create(
+            source_image=self.itea_high_early.best_detection.source_image,
+            occurrence=self.itea_high_early,
+            timestamp=self.itea_high_early.best_detection.timestamp,
+            bbox=[0.5, 0.5, 0.6, 0.6],
+            path="detections/itea_dup_1320.jpg",
+        )
+        collection = SourceImageCollection.objects.create(project=self.project, name="ex-1320")
+        collection.images.set(SourceImage.objects.filter(deployment=self.deployment))
+        row = self._rows(f"{self.base_url}&collection={collection.pk}&with_example_occurrences=true")["Vanessa itea"]
+        self.assertEqual(row["example_occurrence"]["id"], self.itea_high_early.id)
+        self.assertEqual(row["best_scoring_occurrence_id"], self.itea_high_early.id)
+        self.assertEqual(row["last_detected_occurrence_id"], self.itea_low_late.id)
+        # The example is drawn from the same collection-scoped set the count reports: itea has
+        # exactly its two occurrences here, and the extra detection must not inflate that count.
+        # This pins example/count consistency on the aggregation (collection) path, which uses
+        # a different SQL shape (GROUP BY) than the default correlated-subquery path.
+        self.assertEqual(row["occurrences_count"], 2)
+
+    def test_higher_rank_with_direct_determination_has_example(self):
+        # A higher-rank taxon that is *itself* used for identifications (occurrences
+        # determined directly to the genus, not rolled up from a species) does get an
+        # example. Exact-determination selection applies at every rank; only pure roll-up
+        # ancestors with no direct occurrence resolve to NULL (see the test above).
+        genus_direct = self._make_occurrence(self.genus, self.images[1], score=0.88)
+        row = self._rows(self.base_url + "&with_example_occurrences=true")["Vanessa"]
+        self.assertEqual(row["example_occurrence"]["id"], genus_direct.id)
+        self.assertEqual(row["best_scoring_occurrence_id"], genus_direct.id)
+        self.assertEqual(row["last_detected_occurrence_id"], genus_direct.id)
+
+    def test_draft_project_examples_hidden_from_non_members(self):
+        # Example occurrences expose occurrence ids and detection crop URLs, so on a draft
+        # project they must not reach a non-member. A project member still sees them.
+        self.project.draft = True
+        self.project.save()
+        member = User.objects.create_user(email="member1320@insectai.org")
+        self.project.members.add(member)
+        stranger = User.objects.create_user(email="stranger1320@insectai.org")
+
+        url = self.base_url + "&with_example_occurrences=true"
+
+        self.client.force_authenticate(user=member)
+        member_rows = self._rows(url)
+        self.assertIn("Vanessa itea", member_rows)
+        self.assertIsNotNone(member_rows["Vanessa itea"]["example_occurrence"])
+
+        # A non-member is refused the draft project outright (same 404 the other
+        # project-scoped taxa endpoints return), so no counts, ids or crop URLs leak.
+        self.client.force_authenticate(user=stranger)
+        res = self.client.get(url)
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND, res.content)
+
+    def test_bad_flag_returns_400(self):
+        res = self.client.get(self.base_url + "&with_example_occurrences=notabool")
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class TestDeviceAndSiteFilters(APITestCase):
+    """Filtering occurrences and taxa by the deployment's device and research site.
+
+    A deployment records both a ``device`` (the camera/hardware configuration) and a
+    ``research_site``. Users can scope the occurrence and taxa lists to one device or
+    one site so they can, for example, build a presence matrix per site. These tests
+    pin that the occurrence list filters exactly to the chosen device/site, that the
+    taxa list restricts membership the same way (not just its annotated counts), and
+    that an unknown or foreign-project device/site id is rejected with a 404 on the taxa
+    endpoint.
+    """
+
+    def setUp(self):
+        self.project, self.deployment_a = setup_test_project(reuse=False)
+        create_taxa(self.project)
+        self.cardui = Taxon.objects.get(name="Vanessa cardui")
+        self.atalanta = Taxon.objects.get(name="Vanessa atalanta")
+
+        # Two devices and two sites, each pinned to its own deployment.
+        self.device_a = Device.objects.create(name="Device A", project=self.project)
+        self.device_b = Device.objects.create(name="Device B", project=self.project)
+        self.site_a = Site.objects.create(name="Site A", project=self.project)
+        self.site_b = Site.objects.create(name="Site B", project=self.project)
+
+        self.deployment_a.device = self.device_a
+        self.deployment_a.research_site = self.site_a
+        self.deployment_a.save()
+        self.deployment_b = Deployment.objects.create(
+            name="Deployment B",
+            project=self.project,
+            device=self.device_b,
+            research_site=self.site_b,
+        )
+
+        # Deployment A only sees cardui; deployment B only sees atalanta. This lets the
+        # device/site filter be checked by both the occurrence count and the taxa membership.
+        create_captures(deployment=self.deployment_a, num_nights=1, images_per_night=2)
+        create_captures(deployment=self.deployment_b, num_nights=1, images_per_night=2)
+        create_occurrences(deployment=self.deployment_a, num=3, taxon=self.cardui, determination_score=0.9)
+        create_occurrences(deployment=self.deployment_b, num=2, taxon=self.atalanta, determination_score=0.9)
+
+    def _occurrence_count(self, **params):
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        res = self.client.get(f"/api/v2/occurrences/?project_id={self.project.pk}&{query}")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        return res.json()["count"]
+
+    def _taxa_names(self, **params):
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        res = self.client.get(f"/api/v2/taxa/?project_id={self.project.pk}&limit=1000&{query}")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        return {row["name"] for row in res.json()["results"]}
+
+    def test_occurrences_filtered_by_device(self):
+        self.assertEqual(self._occurrence_count(), 5)
+        self.assertEqual(self._occurrence_count(deployment__device=self.device_a.pk), 3)
+        self.assertEqual(self._occurrence_count(deployment__device=self.device_b.pk), 2)
+
+    def test_occurrences_filtered_by_site(self):
+        self.assertEqual(self._occurrence_count(deployment__research_site=self.site_a.pk), 3)
+        self.assertEqual(self._occurrence_count(deployment__research_site=self.site_b.pk), 2)
+
+    def test_taxa_membership_restricted_by_device(self):
+        # The taxa list must drop to only the taxa observed on the chosen device, not
+        # merely re-scope the counts of the full taxa set.
+        self.assertEqual(self._taxa_names(deployment__device=self.device_a.pk), {"Vanessa cardui"})
+        self.assertEqual(self._taxa_names(deployment__device=self.device_b.pk), {"Vanessa atalanta"})
+
+    def test_taxa_membership_restricted_by_site(self):
+        self.assertEqual(self._taxa_names(deployment__research_site=self.site_a.pk), {"Vanessa cardui"})
+        self.assertEqual(self._taxa_names(deployment__research_site=self.site_b.pk), {"Vanessa atalanta"})
+
+    def test_unknown_device_or_site_returns_404_on_taxa(self):
+        for param in ("deployment__device", "deployment__research_site"):
+            res = self.client.get(f"/api/v2/taxa/?project_id={self.project.pk}&{param}=999999")
+            self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND, param)
+
+    def test_other_projects_device_or_site_returns_404_on_taxa(self):
+        """A foreign project's id is rejected like an unknown one, not answered with an empty list."""
+        other_project, _ = setup_test_project(reuse=False)
+        other_device = Device.objects.create(name="Other device", project=other_project)
+        other_site = Site.objects.create(name="Other site", project=other_project)
+        for param, obj in (("deployment__device", other_device), ("deployment__research_site", other_site)):
+            res = self.client.get(f"/api/v2/taxa/?project_id={self.project.pk}&{param}={obj.pk}")
+            self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND, param)
+
+    def test_device_or_site_used_by_a_station_filters_taxa(self):
+        """The taxa filter accepts what the device and site choices offer: a record one of the
+        project's stations uses, even when it belongs to no project (older data)."""
+        shared_device = Device.objects.create(name="Shared device", project=None)
+        shared_site = Site.objects.create(name="Shared site", project=None)
+        Deployment.objects.filter(pk=self.deployment_b.pk).update(device=shared_device, research_site=shared_site)
+        self.assertEqual(self._taxa_names(deployment__device=shared_device.pk), {"Vanessa atalanta"})
+        self.assertEqual(self._taxa_names(deployment__research_site=shared_site.pk), {"Vanessa atalanta"})
+
+    def test_non_integer_id_returns_400_not_500(self):
+        # A malformed id must be a client error on both endpoints, not an unhandled 500.
+        # The taxa view validates the id before the existence lookup; the occurrence view
+        # gets the same 400 from django-filter. Both must agree.
+        for endpoint in ("taxa", "occurrences"):
+            for param in ("deployment__device", "deployment__research_site"):
+                res = self.client.get(f"/api/v2/{endpoint}/?project_id={self.project.pk}&{param}=abc")
+                self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, f"{endpoint}?{param}=abc")
+
+
+class TestDetectionNullMarker(TestCase):
+    """
+    Covers the null-marker abstraction added for Issue #1310 follow-up:
+    Detection.is_null_marker, Detection.build_null_marker, and
+    DetectionQuerySet.valid() / .null_markers().
+    """
+
+    def setUp(self):
+        from ami.ml.models.algorithm import Algorithm
+
+        self.project = Project.objects.create(name="Null Marker Test Project")
+        self.deployment = Deployment.objects.create(project=self.project, name="dep")
+        self.source_image = SourceImage.objects.create(
+            deployment=self.deployment,
+            project=self.project,
+            path="nullmarker-test.jpg",
+        )
+        self.algorithm = Algorithm.objects.create(name="test-detector", key="test-detector", task_type="detection")
+
+    def test_is_null_marker_for_bbox_none(self):
+        det = Detection.objects.create(
+            source_image=self.source_image,
+            bbox=None,
+            detection_algorithm=self.algorithm,
+        )
+        self.assertTrue(det.is_null_marker)
+
+    def test_is_null_marker_false_for_real_detection(self):
+        det = Detection.objects.create(
+            source_image=self.source_image,
+            bbox=[0.0, 0.0, 1.0, 1.0],
+            detection_algorithm=self.algorithm,
+        )
+        self.assertFalse(det.is_null_marker)
+
+    def test_build_null_marker_sets_canonical_fields(self):
+        det = Detection.build_null_marker(self.source_image, self.algorithm)
+        self.assertIsNone(det.bbox)
+        self.assertEqual(det.source_image, self.source_image)
+        self.assertEqual(det.detection_algorithm, self.algorithm)
+        # timestamp is intentionally not set on the builder — Detection.save() backfills
+        # it from the source image's capture time, so the marker sorts by capture time
+        # rather than processing time.
+        self.assertIsNone(det.timestamp)
+        self.assertTrue(det.is_null_marker)
+
+    def test_valid_and_null_markers_are_disjoint_and_complete(self):
+        real = Detection.objects.create(
+            source_image=self.source_image,
+            bbox=[0.0, 0.0, 1.0, 1.0],
+            detection_algorithm=self.algorithm,
+        )
+        null_marker = Detection.objects.create(
+            source_image=self.source_image,
+            bbox=None,
+            detection_algorithm=self.algorithm,
+        )
+        scoped = Detection.objects.filter(source_image=self.source_image)
+        valid_pks = set(scoped.valid().values_list("pk", flat=True))
+        null_pks = set(scoped.null_markers().values_list("pk", flat=True))
+        self.assertEqual(valid_pks, {real.pk})
+        self.assertEqual(null_pks, {null_marker.pk})
+        self.assertEqual(valid_pks & null_pks, set())
+
+
+class TestOccurrenceJobFilter(APITestCase):
+    """
+    Covers the ``?job=`` occurrence filter: occurrences with a detection, a classification
+    or an algorithm result written by the given job. Each occurrence must appear once, however
+    many of its rows the job wrote, and a malformed id must be a 400, not a 500.
+    """
+
+    def setUp(self):
+        from ami.main.models import Taxon
+        from ami.ml.models.algorithm import Algorithm
+
+        self.project = Project.objects.create(name="Occurrence Job Filter Project")
+        self.deployment = Deployment.objects.create(project=self.project, name="dep")
+        self.event = Event.objects.create(
+            project=self.project,
+            deployment=self.deployment,
+            group_by="2024-01-01",
+            start=datetime.datetime(2024, 1, 1, 0, 0),
+        )
+        self.source_image = SourceImage.objects.create(
+            deployment=self.deployment,
+            project=self.project,
+            event=self.event,
+            path="occ-job-filter.jpg",
+        )
+        self.taxon = Taxon.objects.create(name="Occurrence Job Filter Taxon")
+        self.algorithm = Algorithm.objects.create(name="Job Filter Algorithm", version=1, task_type="classification")
+        self.job = Job.objects.create(project=self.project, name="Job under test")
+        self.other_job = Job.objects.create(project=self.project, name="Other job")
+
+        # The job wrote the detection only.
+        self.occ_detected = self._make_occurrence([(self.job, [None])])
+        # The job wrote a classification on another job's detection.
+        self.occ_classified = self._make_occurrence([(self.other_job, [self.job])])
+        # The job wrote three detections and their classifications: the duplicate-row trap.
+        self.occ_multi = self._make_occurrence([(self.job, [self.job, self.job])] * 3)
+        # Only the other job, and no job at all, must not match.
+        self.occ_other = self._make_occurrence([(self.other_job, [self.other_job])])
+        self.occ_none = self._make_occurrence([(None, [None])])
+        # The job wrote only an algorithm result, as a post-processing run that changes no prediction does.
+        self.occ_result = self._make_occurrence([(None, [None])])
+        AlgorithmResult.objects.record(
+            occurrence=self.occ_result,
+            algorithm=self.algorithm,
+            job=self.job,
+            kind=SizeFilterResultData.kind,
+            data={"relative_size": 0.001},
+        )
+
+    def _make_occurrence(self, detections) -> Occurrence:
+        """``detections`` is a list of (detection job, [classification jobs])."""
+        occ = Occurrence.objects.create(
+            project=self.project,
+            event=self.event,
+            deployment=self.deployment,
+            determination=self.taxon,
+            determination_score=0.9,
+        )
+        for detection_job, classification_jobs in detections:
+            detection = Detection.objects.create(
+                source_image=self.source_image,
+                bbox=[0.0, 0.0, 1.0, 1.0],
+                occurrence=occ,
+                job=detection_job,
+            )
+            for classification_job in classification_jobs:
+                detection.classifications.create(
+                    taxon=self.taxon,
+                    algorithm=self.algorithm,
+                    score=0.9,
+                    timestamp=datetime.datetime.now(),
+                    job=classification_job,
+                )
+        return occ
+
+    def _list(self, job_param):
+        return self.client.get(f"/api/v2/occurrences/?project_id={self.project.pk}&job={job_param}&limit=50")
+
+    def test_returns_each_occurrence_the_job_wrote_once(self):
+        response = self._list(self.job.pk)
+        self.assertEqual(response.status_code, 200)
+        ids = [row["id"] for row in response.json()["results"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(
+            set(ids), {self.occ_detected.pk, self.occ_classified.pk, self.occ_multi.pk, self.occ_result.pk}
+        )
+        self.assertEqual(response.json()["count"], 4)
+
+    def test_other_job_matches_only_its_own_occurrences(self):
+        response = self._list(self.other_job.pk)
+        self.assertEqual(response.status_code, 200)
+        ids = {row["id"] for row in response.json()["results"]}
+        self.assertEqual(ids, {self.occ_classified.pk, self.occ_other.pk})
+
+    def test_non_integer_job_is_a_bad_request(self):
+        response = self._list("abc")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("job", response.json())
+
+    def test_filter_stays_inside_the_occurrence_query(self):
+        """The filter adds no queries of its own: one statement for the rows and one for the count,
+        with no ids read into Python first and no query per occurrence. Cachalot is off so every
+        query counts."""
+        from ami.tests.fixtures.queries import no_query_cache
+
+        def filtered():
+            return Occurrence.objects.filter(project=self.project).created_or_updated_by_job(self.job.pk)
+
+        with no_query_cache():
+            with self.assertNumQueries(1):
+                ids = {occurrence.pk for occurrence in filtered()}
+            with self.assertNumQueries(1):
+                count = filtered().count()
+        self.assertEqual(ids, {self.occ_detected.pk, self.occ_classified.pk, self.occ_multi.pk, self.occ_result.pk})
+        self.assertEqual(count, 4)
+
+
+class TestCleanupNullOnlyOccurrencesCommand(TestCase):
+    """
+    Covers ami/main/management/commands/cleanup_null_only_occurrences.py.
+    Verifies dry-run reports counts without deleting and --commit deletes
+    phantom occurrences and dangling null markers, leaving valid rows alone.
+    """
+
+    def setUp(self):
+        from ami.main.models import Taxon
+        from ami.ml.models.algorithm import Algorithm
+
+        self.project = Project.objects.create(name="Cleanup Cmd Test Project")
+        self.deployment = Deployment.objects.create(project=self.project, name="dep")
+        self.event = Event.objects.create(
+            project=self.project,
+            deployment=self.deployment,
+            group_by="2024-01-01",
+            start=datetime.datetime(2024, 1, 1, 0, 0),
+        )
+        self.algorithm = Algorithm.objects.create(
+            name="cleanup-detector", key="cleanup-detector", task_type="detection"
+        )
+        self.taxon = Taxon.objects.create(name="Cleanup Test Taxon")
+
+        self.img_with_real = SourceImage.objects.create(
+            deployment=self.deployment,
+            project=self.project,
+            event=self.event,
+            path="with-real.jpg",
+        )
+        self.img_only_null = SourceImage.objects.create(
+            deployment=self.deployment,
+            project=self.project,
+            event=self.event,
+            path="only-null.jpg",
+        )
+
+        self.valid_occurrence = Occurrence.objects.create(
+            project=self.project,
+            event=self.event,
+            deployment=self.deployment,
+            determination=self.taxon,
+        )
+        self.real_detection = Detection.objects.create(
+            source_image=self.img_with_real,
+            bbox=[0.0, 0.0, 1.0, 1.0],
+            detection_algorithm=self.algorithm,
+            occurrence=self.valid_occurrence,
+        )
+        self.null_on_processed_image = Detection.objects.create(
+            source_image=self.img_with_real,
+            bbox=None,
+            detection_algorithm=self.algorithm,
+        )
+
+        self.phantom_occurrence = Occurrence.objects.create(
+            project=self.project,
+            event=self.event,
+            deployment=self.deployment,
+            determination=self.taxon,
+        )
+        self.phantom_null = Detection.objects.create(
+            source_image=self.img_only_null,
+            bbox=None,
+            detection_algorithm=self.algorithm,
+            occurrence=self.phantom_occurrence,
+        )
+
+        # A different (partial-write) shape: an occurrence with a real detection but a
+        # missing determination. Occurrence.valid() excludes it (determination IS NULL),
+        # but the cleanup command must NOT delete it — doing so would SET_NULL the real
+        # detection's occurrence FK and strand a classified detection on an image that
+        # filter_processed_images then skips forever. The command's phantom predicate is
+        # deliberately narrower than valid() to spare exactly this case.
+        self.img_real_no_determination = SourceImage.objects.create(
+            deployment=self.deployment,
+            project=self.project,
+            event=self.event,
+            path="real-no-determination.jpg",
+        )
+        self.occ_real_no_determination = Occurrence.objects.create(
+            project=self.project,
+            event=self.event,
+            deployment=self.deployment,
+            determination=None,
+        )
+        self.real_detection_no_determination = Detection.objects.create(
+            source_image=self.img_real_no_determination,
+            bbox=[0.0, 0.0, 1.0, 1.0],
+            detection_algorithm=self.algorithm,
+            occurrence=self.occ_real_no_determination,
+        )
+
+    def _call_command(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        out = StringIO()
+        call_command("cleanup_null_only_occurrences", *args, stdout=out)
+        return out.getvalue()
+
+    def test_dry_run_reports_counts_without_deleting(self):
+        output = self._call_command(f"--project={self.project.pk}")
+        self.assertIn("Phantom occurrences", output)
+        self.assertIn("Dangling null-marker detections", output)
+        self.assertIn("Dry run", output)
+        self.assertTrue(Occurrence.objects.filter(pk=self.phantom_occurrence.pk).exists())
+        self.assertTrue(Detection.objects.filter(pk=self.phantom_null.pk).exists())
+
+    def test_commit_deletes_phantoms_and_dangling_null_markers(self):
+        self._call_command(f"--project={self.project.pk}", "--commit")
+        self.assertFalse(Occurrence.objects.filter(pk=self.phantom_occurrence.pk).exists())
+        self.assertFalse(Detection.objects.filter(pk=self.phantom_null.pk).exists())
+        self.assertTrue(Occurrence.objects.filter(pk=self.valid_occurrence.pk).exists())
+        self.assertTrue(Detection.objects.filter(pk=self.real_detection.pk).exists())
+        self.assertTrue(
+            Detection.objects.filter(pk=self.null_on_processed_image.pk).exists(),
+            "Null markers on images with at least one real detection must be kept",
+        )
+        self.assertTrue(
+            Occurrence.objects.filter(pk=self.occ_real_no_determination.pk).exists(),
+            "Occurrence with a real detection but a missing determination is a partial-write "
+            "shape, not Issue #1310 debris — it must be preserved, not deleted",
+        )
+        self.real_detection_no_determination.refresh_from_db()
+        self.assertEqual(
+            self.real_detection_no_determination.occurrence_id,
+            self.occ_real_no_determination.pk,
+            "The real detection must keep its occurrence FK — deleting the occurrence would "
+            "SET_NULL it and strand the detection",
+        )
+
+    def test_commit_is_idempotent(self):
+        self._call_command(f"--project={self.project.pk}", "--commit")
+        second_run = self._call_command(f"--project={self.project.pk}", "--commit")
+        self.assertIn("Nothing to clean up", second_run)
+
+
+class OccurrenceAdminChangelistTest(TestCase):
+    """OccurrenceAdmin changelist behavior: the detections_count subquery
+    annotation (including the zero-detection case) and the jump-to-occurrence-by-id
+    search. The changelist carries the per-occurrence post-processing trigger, so it
+    needs to stay both correct and usable on a large table."""
+
+    def setUp(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+
+        from ami.main.admin import OccurrenceAdmin
+
+        self.admin = OccurrenceAdmin(Occurrence, AdminSite())
+        self.factory = RequestFactory()
+        self.superuser = User.objects.create_superuser(email="occ-admin@insectai.org", password="x")  # type: ignore
+        self.project = Project.objects.create(name="Occurrence Admin Test Project")
+        self.deployment = Deployment.objects.create(project=self.project, name="dep")
+        self.source_image = SourceImage.objects.create(
+            deployment=self.deployment, project=self.project, path="occ-admin-test.jpg"
+        )
+
+    def _request(self):
+        request = self.factory.get("/admin/main/occurrence/")
+        request.user = self.superuser
+        return request
+
+    def _make_occurrence(self, num_detections: int) -> Occurrence:
+        occ = Occurrence.objects.create(project=self.project, deployment=self.deployment)
+        for _ in range(num_detections):
+            Detection.objects.create(source_image=self.source_image, bbox=[0, 0, 1, 1], occurrence=occ)
+        return occ
+
+    def test_detections_count_counts_per_occurrence_including_zero(self):
+        """The subquery annotation reports each occurrence's own detection count, and
+        Coalesce yields 0 (not NULL) for an occurrence with no detections."""
+        two = self._make_occurrence(2)
+        zero = self._make_occurrence(0)
+
+        by_pk = {o.pk: o.detections_count for o in self.admin.get_queryset(self._request())}
+        self.assertEqual(by_pk[two.pk], 2)
+        self.assertEqual(by_pk[zero.pk], 0)
+
+    def test_numeric_search_is_an_exact_id_lookup(self):
+        """An all-digit search term jumps straight to that occurrence by id.
+
+        This is the canonical test of the shared ``IdSearchAdminMixin``; the
+        Detection and Classification admins inherit the same behavior and do not
+        re-test it.
+        """
+        target = self._make_occurrence(1)
+        other = self._make_occurrence(1)
+
+        base = self.admin.get_queryset(self._request())
+        results, _ = self.admin.get_search_results(self._request(), base, str(target.pk))
+        pks = set(results.values_list("pk", flat=True))
+        self.assertEqual(pks, {target.pk})
+        self.assertNotIn(other.pk, pks)
+
+    def test_out_of_range_numeric_search_returns_no_results(self):
+        """A digit term too large for a bigint id returns an empty result instead of
+        letting the database raise a DataError (it cannot match any real id)."""
+        self._make_occurrence(1)
+
+        base = self.admin.get_queryset(self._request())
+        # 9223372036854775807 is the bigint max; one past it cannot be a valid id.
+        results, _ = self.admin.get_search_results(self._request(), base, "9223372036854775808")
+        self.assertEqual(list(results), [])
+
+    def test_text_search_still_matches_determination_name(self):
+        """A non-numeric term falls through to the determination-name search (and does
+        not raise from trying to cast the term to the integer id field)."""
+        from ami.main.models import Taxon
+
+        occ = self._make_occurrence(1)
+        occ.determination = Taxon.objects.create(name="Danaus plexippus")
+        occ.save(update_determination=False)
+
+        base = self.admin.get_queryset(self._request())
+        results, _ = self.admin.get_search_results(self._request(), base, "Danaus")
+        self.assertIn(occ.pk, set(results.values_list("pk", flat=True)))
+
+    def test_recompute_determination_action_refreshes_from_classifications(self):
+        """The recompute action re-derives the determination from current
+        classifications — needed because editing classifications by hand does not
+        trigger the recompute that Occurrence/Identification saves do."""
+        from django.contrib.messages.storage.fallback import FallbackStorage
+
+        from ami.main.models import Taxon
+        from ami.ml.models import Algorithm
+        from ami.ml.models.algorithm import AlgorithmTaskType
+
+        taxon = Taxon.objects.create(name="Recompute species", rank="SPECIES")
+        algorithm = Algorithm.objects.create(
+            name="recompute-classifier", task_type=AlgorithmTaskType.CLASSIFICATION.value
+        )
+        occ = self._make_occurrence(0)
+        detection = Detection.objects.create(source_image=self.source_image, bbox=[0, 0, 1, 1], occurrence=occ)
+        Classification.objects.create(
+            detection=detection, taxon=taxon, algorithm=algorithm, score=0.9, terminal=True, timestamp=timezone.now()
+        )
+        # Creating the classification did not recompute the occurrence determination.
+        occ.refresh_from_db()
+        self.assertIsNone(occ.determination)
+
+        request = self._request()
+        request.session = {}
+        setattr(request, "_messages", FallbackStorage(request))
+        self.admin.recompute_determination(request, Occurrence.objects.filter(pk=occ.pk))
+        occ.refresh_from_db()
+        self.assertEqual(occ.determination, taxon)
+
+
+class DetectionAdminChangelistTest(TestCase):
+    """DetectionAdmin changelist counts classifications with a correlated subquery,
+    including the zero-classification case (Coalesced to 0). The grouped Count it
+    replaces could exhaust work_mem and error out on a large table.
+
+    The id search box is the shared ``IdSearchAdminMixin``, exercised once in
+    ``OccurrenceAdminChangelistTest``; it is not re-tested per admin."""
+
+    def setUp(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+
+        from ami.main.admin import DetectionAdmin
+        from ami.ml.models import Algorithm
+        from ami.ml.models.algorithm import AlgorithmTaskType
+
+        self.admin = DetectionAdmin(Detection, AdminSite())
+        self.factory = RequestFactory()
+        self.superuser = User.objects.create_superuser(email="det-admin@insectai.org", password="x")  # type: ignore
+        self.project = Project.objects.create(name="Detection Admin Test Project")
+        self.deployment = Deployment.objects.create(project=self.project, name="dep")
+        self.source_image = SourceImage.objects.create(
+            deployment=self.deployment, project=self.project, path="det-admin-test.jpg"
+        )
+        self.algorithm = Algorithm.objects.create(
+            name="det-admin-classifier", task_type=AlgorithmTaskType.CLASSIFICATION.value
+        )
+
+    def _request(self):
+        request = self.factory.get("/admin/main/detection/")
+        request.user = self.superuser
+        return request
+
+    def test_classifications_count_counts_per_detection_including_zero(self):
+        two = Detection.objects.create(source_image=self.source_image, bbox=[0, 0, 1, 1])
+        for _ in range(2):
+            Classification.objects.create(detection=two, algorithm=self.algorithm, timestamp=timezone.now())
+        zero = Detection.objects.create(source_image=self.source_image, bbox=[0, 0, 1, 1])
+
+        by_pk = {d.pk: d.classifications_count for d in self.admin.get_queryset(self._request())}
+        self.assertEqual(by_pk[two.pk], 2)
+        self.assertEqual(by_pk[zero.pk], 0)
+
+
+class ClassificationAdminChangelistTest(TestCase):
+    """ClassificationAdmin counts the scores/logits arrays in SQL (cardinality) and
+    defers the arrays, so the changelist doesn't transfer thousands of floats per
+    row just to show their length."""
+
+    def setUp(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+
+        from ami.main.admin import ClassificationAdmin
+        from ami.ml.models import Algorithm
+        from ami.ml.models.algorithm import AlgorithmTaskType
+
+        self.admin = ClassificationAdmin(Classification, AdminSite())
+        self.factory = RequestFactory()
+        self.superuser = User.objects.create_superuser(email="clf-admin@insectai.org", password="x")  # type: ignore
+        self.project = Project.objects.create(name="Classification Admin Test Project")
+        self.deployment = Deployment.objects.create(project=self.project, name="dep")
+        self.source_image = SourceImage.objects.create(
+            deployment=self.deployment, project=self.project, path="clf-admin-test.jpg"
+        )
+        self.detection = Detection.objects.create(source_image=self.source_image, bbox=[0, 0, 1, 1])
+        self.algorithm = Algorithm.objects.create(
+            name="clf-admin-classifier", task_type=AlgorithmTaskType.CLASSIFICATION.value
+        )
+
+    def _request(self):
+        request = self.factory.get("/admin/main/classification/")
+        request.user = self.superuser
+        return request
+
+    def test_scores_and_logits_counted_in_sql_including_empty(self):
+        clf = Classification.objects.create(
+            detection=self.detection,
+            algorithm=self.algorithm,
+            timestamp=timezone.now(),
+            scores=[0.1, 0.2, 0.3],
+            logits=None,
+        )
+        row = next(c for c in self.admin.get_queryset(self._request()) if c.pk == clf.pk)
+        self.assertEqual(row.scores_count, 3)
+        self.assertEqual(row.logits_count, 0)
+
+
+class TestCaptureSetChoices(APITestCase):
+    """Choices endpoint for capture set filters and pickers.
+
+    Pins the contract those consumers rely on: names without counts, most recently
+    updated first, and a single capped response rather than pages.
+    """
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(email="picker@insectai.org", is_staff=False)
+        self.project = Project.objects.create(name="Picker project", owner=self.user)
+        self.other_project = Project.objects.create(name="Other project", owner=self.user)
+        # A new project starts with a capture set holding all of its captures.
+        self.starting_collection = SourceImageCollection.objects.get(project=self.project)
+        self.oldest, self.middle, self.newest = (
+            SourceImageCollection.objects.create(name=name, project=self.project, method="manual")
+            for name in ("Oldest", "Middle", "Newest")
+        )
+        # updated_at is auto_now, so write the timestamps directly instead of relying on
+        # the order the rows were created in.
+        for days_ago, collection in enumerate([self.newest, self.middle, self.oldest, self.starting_collection]):
+            SourceImageCollection.objects.filter(pk=collection.pk).update(
+                updated_at=timezone.now() - datetime.timedelta(days=days_ago)
+            )
+        self.expected_order = ["Newest", "Middle", "Oldest", self.starting_collection.name]
+        self.other_collection = SourceImageCollection.objects.create(
+            name="Elsewhere", project=self.other_project, method="manual"
+        )
+        self.url = f"/api/v2/captures/collections/choices/?project_id={self.project.pk}"
+
+    def test_most_recently_updated_capture_set_comes_first(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([row["name"] for row in response.json()["results"]], self.expected_order)
+
+    def test_choices_omit_the_capture_occurrence_and_taxa_counts(self):
+        response = self.client.get(self.url)
+        row = response.json()["results"][0]
+        self.assertEqual(sorted(row.keys()), ["details", "id", "method", "name", "user_permissions"])
+
+    def test_choices_are_limited_to_the_requested_project(self):
+        response = self.client.get(self.url)
+        returned_ids = {row["id"] for row in response.json()["results"]}
+        self.assertEqual(
+            returned_ids,
+            {self.oldest.pk, self.middle.pk, self.newest.pk, self.starting_collection.pk},
+        )
+
+    def test_a_project_is_required(self):
+        response = self.client.get("/api/v2/captures/collections/choices/")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_capture_sets_in_a_draft_project_are_hidden_from_non_members(self):
+        draft_project = Project.objects.create(name="Draft project", owner=self.user, draft=True)
+        SourceImageCollection.objects.create(name="Secret", project=draft_project, method="manual")
+
+        response = self.client.get(f"/api/v2/captures/collections/choices/?project_id={draft_project.pk}")
+
+        self.assertEqual(response.json()["results"], [])
+
+    def test_the_list_endpoint_still_reports_capture_counts(self):
+        response = self.client.get(f"/api/v2/captures/collections/?project_id={self.project.pk}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        row = response.json()["results"][0]
+        self.assertIn("source_images_count", row)
+
+    def test_the_list_endpoint_also_defaults_to_most_recently_updated_first(self):
+        response = self.client.get(f"/api/v2/captures/collections/?project_id={self.project.pk}")
+        self.assertEqual([row["name"] for row in response.json()["results"]], self.expected_order)
+
+    def test_sorting_by_a_count_still_works_on_the_list_endpoint(self):
+        response = self.client.get(
+            f"/api/v2/captures/collections/?project_id={self.project.pk}&ordering=source_images_count"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_a_dropdown_gets_one_capped_response_instead_of_pages(self):
+        """The response size is the same whether or not a caller asks for a limit.
+
+        A dropdown cannot page, so the endpoint neither falls back to the small
+        project-wide default nor lets a caller raise the cap. Reaching capture sets
+        past the cap is what the search field in #1380 is for.
+        """
+        SourceImageCollection.objects.bulk_create(
+            SourceImageCollection(name=f"Bulk {index}", project=self.project, method="manual") for index in range(120)
+        )
+        for query in ("", "&limit=500"):
+            with self.subTest(query=query):
+                body = self.client.get(f"{self.url}{query}").json()
+                self.assertEqual(len(body["results"]), 100)
+                # The total still reports every capture set, so a caller can tell that
+                # what it received is a subset.
+                self.assertEqual(body["count"], SourceImageCollection.objects.filter(project=self.project).count())
+
+
+class TestHugeTableFilterParams(APITestCase):
+    """Pin the query-parameter contract for ``RelatedIdFilter`` params on huge related tables.
+
+    Each param in ``ENDPOINT_PARAMS`` must filter by id exactly as the auto-generated
+    ``ModelChoiceFilter`` did. One deliberate difference: an id with no matching row
+    returns an empty page instead of a validation error, because a plain number filter
+    does not check that the id exists. Non-integer values are still rejected.
+    """
+
+    ENDPOINT_PARAMS = [
+        ("/api/v2/detections/", "source_image"),
+        ("/api/v2/occurrences/", "detections__source_image"),
+        ("/api/v2/classifications/", "taxon"),
+        ("/api/v2/taxa/", "parent"),
+        ("/api/v2/identifications/", "occurrence"),
+        ("/api/v2/identifications/", "taxon"),
+    ]
+
+    def setUp(self):
+        self.project, self.deployment = setup_test_project(reuse=False)
+        create_taxa(self.project)
+        create_captures(deployment=self.deployment, num_nights=1, images_per_night=10)
+        taxa = list(Taxon.objects.filter(projects=self.project)[:2])
+        assert len(taxa) == 2
+        self.taxon_a, self.taxon_b = taxa
+        create_occurrences(deployment=self.deployment, num=4, taxon=self.taxon_a)
+        create_occurrences(deployment=self.deployment, num=4, taxon=self.taxon_b)
+
+        # Let every occurrence through the project's default score filters so
+        # the ORM mirrors below match the list endpoints row for row.
+        self.project.default_filters_score_threshold = 0.0
+        self.project.save()
+
+        self.user = User.objects.create_user(  # type: ignore
+            email="hugetablefilters@insectai.org",
+            is_staff=True,
+            is_superuser=True,
+        )
+        self.client.force_authenticate(user=self.user)
+
+        self.capture = SourceImage.objects.filter(deployment=self.deployment, detections__isnull=False).first()
+        assert self.capture is not None
+
+        occurrences = list(Occurrence.objects.filter(project=self.project)[:2])
+        assert len(occurrences) == 2
+        self.identification_a = Identification.objects.create(
+            user=self.user, occurrence=occurrences[0], taxon=self.taxon_a
+        )
+        self.identification_b = Identification.objects.create(
+            user=self.user, occurrence=occurrences[1], taxon=self.taxon_b
+        )
+
+    def _get_ids(self, path: str, params: dict) -> set[int]:
+        query = "&".join(f"{key}={value}" for key, value in params.items())
+        response = self.client.get(f"{path}?{query}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return {row["id"] for row in response.json()["results"]}
+
+    def _assert_filters_by_id(self, path: str, param: str, value: int, expected_pks: set[int]):
+        """The filtered page must equal the unfiltered page restricted to expected_pks."""
+        base_params = {"project_id": self.project.pk, "limit": 200}
+        unfiltered = self._get_ids(path, base_params)
+        filtered = self._get_ids(path, {**base_params, param: value})
+        self.assertEqual(filtered, unfiltered & expected_pks)
+        # Guard against a filter that silently stops restricting anything.
+        self.assertTrue(filtered)
+        self.assertLess(len(filtered), len(unfiltered))
+
+    def test_detections_filter_by_source_image(self):
+        expected = set(Detection.objects.filter(source_image=self.capture).values_list("pk", flat=True))
+        self._assert_filters_by_id("/api/v2/detections/", "source_image", self.capture.pk, expected)
+
+    def test_occurrences_filter_by_source_image(self):
+        expected = set(Occurrence.objects.filter(detections__source_image=self.capture).values_list("pk", flat=True))
+        self._assert_filters_by_id("/api/v2/occurrences/", "detections__source_image", self.capture.pk, expected)
+
+    def test_classifications_filter_by_taxon(self):
+        expected = set(Classification.objects.filter(taxon=self.taxon_a).values_list("pk", flat=True))
+        self._assert_filters_by_id("/api/v2/classifications/", "taxon", self.taxon_a.pk, expected)
+
+    def test_taxa_filter_by_parent(self):
+        parent = Taxon.objects.filter(direct_children__isnull=False).first()
+        assert parent is not None
+        expected = set(Taxon.objects.filter(parent=parent).values_list("pk", flat=True))
+        self._assert_filters_by_id("/api/v2/taxa/", "parent", parent.pk, expected)
+
+    def test_identifications_filter_by_occurrence(self):
+        expected = {self.identification_a.pk}
+        self._assert_filters_by_id(
+            "/api/v2/identifications/", "occurrence", self.identification_a.occurrence.pk, expected
+        )
+
+    def test_identifications_filter_by_taxon(self):
+        expected = {self.identification_a.pk}
+        self._assert_filters_by_id("/api/v2/identifications/", "taxon", self.taxon_a.pk, expected)
+
+    def test_unknown_id_returns_empty_page(self):
+        """A well-formed id that matches nothing filters everything out rather than erroring."""
+        for path, param in self.ENDPOINT_PARAMS:
+            with self.subTest(path=path, param=param):
+                ids = self._get_ids(path, {"project_id": self.project.pk, "limit": 200, param: 99999999})
+                self.assertEqual(ids, set())
+
+    def test_non_numeric_id_is_rejected(self):
+        for path, param in self.ENDPOINT_PARAMS:
+            with self.subTest(path=path, param=param):
+                response = self.client.get(f"{path}?project_id={self.project.pk}&{param}=abc")
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_fractional_id_is_rejected(self):
+        """``?taxon=1.5`` must 400 rather than be truncated to id 1 and filter by the wrong row."""
+        for path, param in self.ENDPOINT_PARAMS:
+            with self.subTest(path=path, param=param):
+                response = self.client.get(f"{path}?project_id={self.project.pk}&{param}=1.5")
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_out_of_range_id_returns_empty_page(self):
+        """An id wider than a bigint is an unknown id, not a server error: Postgres compares
+        it as numeric and matches nothing."""
+        for path, param in self.ENDPOINT_PARAMS:
+            with self.subTest(path=path, param=param):
+                ids = self._get_ids(path, {"project_id": self.project.pk, "limit": 200, param: "9" * 20})
+                self.assertEqual(ids, set())
+
+
+class TestBrowsableApiFilterFormsStayLightweight(APITestCase):
+    """The browsable API's filter form must not enumerate huge related tables.
+
+    For each list endpoint whose filterset touches the source image or taxon
+    tables, the HTML page must render those filters as number inputs. A
+    ``<select>`` for one of these fields means django-filter regenerated a
+    ``ModelChoiceFilter``, which builds an option per row of the related table
+    and times out against production-sized tables.
+    """
+
+    def setUp(self):
+        self.project, self.deployment = setup_test_project(reuse=False)
+        create_taxa(self.project)
+        create_captures(deployment=self.deployment, num_nights=1, images_per_night=3)
+        create_occurrences(deployment=self.deployment, num=3)
+        # A regular authenticated user sees the page but gets no create forms,
+        # so the only form fields on the page belong to the filter form.
+        self.user = User.objects.create_user(email="browsableforms@insectai.org")  # type: ignore
+        self.client.force_authenticate(user=self.user)
+
+    def _get_html(self, path: str) -> str:
+        response = self.client.get(f"{path}?project_id={self.project.pk}", headers={"accept": "text/html"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.content.decode()
+
+    def _assert_number_input(self, html: str, field_name: str):
+        self.assertNotIn(f'<select name="{field_name}"', html)
+        self.assertIn(f'<input type="number" name="{field_name}"', html)
+
+    def test_detections_browsable_page(self):
+        self._assert_number_input(self._get_html("/api/v2/detections/"), "source_image")
+
+    def test_occurrences_browsable_page(self):
+        self._assert_number_input(self._get_html("/api/v2/occurrences/"), "detections__source_image")
+
+    def test_classifications_browsable_page(self):
+        self._assert_number_input(self._get_html("/api/v2/classifications/"), "taxon")
+
+    def test_taxa_browsable_page(self):
+        self._assert_number_input(self._get_html("/api/v2/taxa/"), "parent")
+
+    def test_identifications_browsable_page(self):
+        # Unauthenticated so no create form is rendered; the identification
+        # create form would itself contain selects for these field names.
+        self.client.force_authenticate(user=None)
+        html = self._get_html("/api/v2/identifications/")
+        self._assert_number_input(html, "occurrence")
+        self._assert_number_input(html, "taxon")
+
+
+class TestOccurrenceDeterminationRefresh(TestCase):
+    """Pin how ``update_occurrence_determination`` keeps the cached determination
+    fields in step with the best identification or prediction.
+
+    The score must follow the winner even when the winning taxon is unchanged:
+    class masking re-scores a classification under a new algorithm without
+    changing its taxon, and a stale lower score hides the occurrence below the
+    project's score threshold. See #1461.
+    """
+
+    def setUp(self):
+        self.project, self.deployment = setup_test_project()
+        create_taxa(project=self.project)
+        create_captures(deployment=self.deployment)
+        taxa = list(Taxon.objects.filter(projects=self.project, rank=TaxonRank.SPECIES.name).order_by("name")[:2])
+        self.taxon_a, self.taxon_b = taxa
+        create_occurrences(deployment=self.deployment, num=1, taxon=self.taxon_a, determination_score=0.38)
+        self.detection = Detection.objects.filter(source_image__deployment=self.deployment).latest("pk")
+        self.occurrence = self.detection.occurrence
+        assert self.occurrence is not None
+        self.assertEqual(self.occurrence.determination, self.taxon_a)
+        self.assertEqual(self.occurrence.determination_score, 0.38)
+        self.masking_algorithm = Algorithm.objects.create(name="Masked classifier", key="masked_classifier_test")
+
+    def _rescore(self, taxon: Taxon, score: float) -> Classification:
+        """Mimic class masking: demote the current terminal classification and add a new
+        terminal one from another algorithm."""
+        self.detection.classifications.update(terminal=False)
+        return self.detection.classifications.create(
+            taxon=taxon,
+            score=score,
+            terminal=True,
+            algorithm=self.masking_algorithm,
+            timestamp=datetime.datetime.now(),
+        )
+
+    def _refresh(self) -> bool:
+        needs_update = update_occurrence_determination(
+            self.occurrence, current_determination=self.occurrence.determination
+        )
+        self.occurrence.refresh_from_db()
+        return needs_update
+
+    def test_score_follows_a_rescored_prediction_with_the_same_taxon(self):
+        """A new best prediction with the same taxon but a different score updates the score."""
+        self._rescore(self.taxon_a, 0.55)
+
+        self.assertTrue(self._refresh())
+        self.assertEqual(self.occurrence.determination, self.taxon_a)
+        self.assertEqual(self.occurrence.determination_score, 0.55)
+
+    def test_taxon_and_score_follow_a_new_best_prediction(self):
+        """A new best prediction with a different taxon updates both fields."""
+        self._rescore(self.taxon_b, 0.55)
+
+        self.assertTrue(self._refresh())
+        self.assertEqual(self.occurrence.determination, self.taxon_b)
+        self.assertEqual(self.occurrence.determination_score, 0.55)
+
+    def test_no_save_when_nothing_changed(self):
+        """When the winner and its score already match, the occurrence is not written."""
+        updated_at = self.occurrence.updated_at
+
+        self.assertFalse(self._refresh())
+        self.assertEqual(self.occurrence.determination, self.taxon_a)
+        self.assertEqual(self.occurrence.determination_score, 0.38)
+        self.assertEqual(self.occurrence.updated_at, updated_at)
+
+    def test_human_identification_wins_over_a_rescored_prediction(self):
+        """A human identification sets the determination and its own score, and a later
+        machine re-score does not overwrite either."""
+        user = User.objects.create_user(email="identifier@insectai.org")  # type: ignore
+        identification = Identification.objects.create(occurrence=self.occurrence, user=user, taxon=self.taxon_b)
+        self.occurrence.refresh_from_db()
+        self.assertEqual(self.occurrence.determination, self.taxon_b)
+        self.assertEqual(self.occurrence.determination_score, identification.score)
+
+        self._rescore(self.taxon_a, 0.99)
+
+        self.assertFalse(self._refresh())
+        self.assertEqual(self.occurrence.determination, self.taxon_b)
+        self.assertEqual(self.occurrence.determination_score, identification.score)
+
+    def test_human_identification_with_the_same_taxon_sets_its_own_score(self):
+        """Confirming the machine's taxon gives the occurrence the identification's
+        score, the same as choosing a different taxon, and a later machine re-score
+        does not move it. A verified occurrence is never hidden by the default score
+        filter because of a low machine score. See #1486."""
+        user = User.objects.create_user(email="identifier@insectai.org")  # type: ignore
+        identification = Identification.objects.create(occurrence=self.occurrence, user=user, taxon=self.taxon_a)
+
+        self.occurrence.refresh_from_db()
+        self.assertEqual(self.occurrence.determination, self.taxon_a)
+        self.assertEqual(self.occurrence.determination_score, identification.score)
+
+        self._rescore(self.taxon_a, 0.55)
+
+        self.assertFalse(self._refresh())
+        self.assertEqual(self.occurrence.determination_score, identification.score)

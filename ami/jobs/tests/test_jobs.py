@@ -9,18 +9,23 @@ from rest_framework.test import APIRequestFactory, APITestCase
 
 from ami.base.serializers import reverse_with_params
 from ami.jobs.models import (
+    DataExportJob,
+    DataStorageSyncJob,
     Job,
     JobDispatchMode,
     JobLog,
     JobProgress,
     JobState,
     MLJob,
+    PostProcessingJob,
+    RegroupEventsJob,
     SourceImageCollectionPopulateJob,
 )
-from ami.main.models import Project, SourceImage, SourceImageCollection
+from ami.main.models import Deployment, Event, Project, SourceImage, SourceImageCollection
 from ami.ml.models import Pipeline
 from ami.ml.models.processing_service import ProcessingService
 from ami.ml.orchestration.jobs import queue_images_to_nats
+from ami.tests.fixtures.main import create_captures
 from ami.users.models import User
 
 logger = logging.getLogger(__name__)
@@ -1212,7 +1217,10 @@ class TestJobDispatchModeFiltering(APITestCase):
 
     def test_ml_job_dispatch_mode_set_on_creation(self):
         """Test that ML jobs get dispatch_mode set based on project feature flags at creation time."""
-        # Without async flag, ML job should default to sync_api
+        # With the async flag disabled, an ML job is dispatched via sync_api.
+        self.project.feature_flags.async_pipeline_workers = False
+        self.project.save()
+
         sync_job = Job.objects.create(
             job_type_key=MLJob.key,
             project=self.project,
@@ -1539,3 +1547,288 @@ class TestListEndpointHeartbeat(APITestCase):
         # may be set by the creation-time get_status() ping, but should be unchanged
         # after the task runs.
         self.assertEqual(sync_service.last_seen, sync_last_seen_before)
+
+
+class TestRegroupEventsJob(TestCase):
+    """
+    Cover the user-visible behaviour of the new RegroupEventsJob:
+    - Runs end-to-end against real captures, produces Events.
+    - Reports summary stats on the regroup stage.
+    - Surfaces a regroup failure as Job FAILURE so admins can see it in the UI.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.project = Project.objects.create(name="Regroup Job Project")
+        self.deployment = Deployment.objects.create(name="Regroup Job Deployment", project=self.project)
+        # Two nightly bursts → at least 2 Events expected
+        create_captures(deployment=self.deployment, num_nights=2, images_per_night=4, interval_minutes=2)
+
+    def test_regroup_job_runs_end_to_end_and_reports_stats(self):
+        Event.objects.filter(deployment=self.deployment).delete()
+        job = Job.objects.create(
+            name="Regroup test",
+            deployment=self.deployment,
+            project=self.project,
+            job_type_key=RegroupEventsJob.key,
+        )
+        job.run()
+        job.refresh_from_db()
+
+        self.assertEqual(job.status, JobState.SUCCESS.value)
+        # Stage and stats are populated.
+        stage = job.progress.get_stage(RegroupEventsJob.key)
+        self.assertEqual(stage.status, JobState.SUCCESS)
+        self.assertEqual(stage.progress, 1)
+        # Retrieval keys are slugify(name) with `-` → `_` (see python_slugify in
+        # ami.jobs.models). Names are the human labels shown in the Jobs UI.
+        params = {p.key: p.value for p in stage.params}
+        self.assertGreaterEqual(params["events_created"], 1, "should report at least one Event created")
+        self.assertGreaterEqual(params["captures_grouped"], 1)
+        names = {p.name for p in stage.params}
+        self.assertIn("Captures grouped", names)
+        self.assertIn("Events created", names)
+        # Real Events exist in the DB.
+        self.assertGreaterEqual(Event.objects.filter(deployment=self.deployment).count(), 1)
+
+    def test_regroup_job_failure_propagates(self):
+        """
+        When ``group_images_into_events`` raises, the JobType propagates so the
+        Celery wrapper records FAILURE. Verifies the regroup-after-sync silent-
+        failure pain (#1157) cannot happen in the Job path.
+        """
+        from unittest.mock import patch
+
+        job = Job.objects.create(
+            name="Regroup failure test",
+            deployment=self.deployment,
+            project=self.project,
+            job_type_key=RegroupEventsJob.key,
+        )
+        with patch("ami.main.models.group_images_into_events", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                job.run()
+
+
+class TestDataStorageSyncJobIncludesRegroupStage(TestCase):
+    """
+    The sync Job now runs grouping as an explicit second stage so logs land on
+    the same Job row and a regroup failure flips the Job to FAILURE rather than
+    silently succeeding (#1157).
+    """
+
+    def test_sync_job_adds_regroup_stage(self):
+        project = Project.objects.create(name="Sync Job Project")
+        deployment = Deployment.objects.create(name="Sync Job Deployment", project=project)
+        create_captures(deployment=deployment, num_nights=1, images_per_night=3, interval_minutes=2)
+
+        # Patch the inner sync call so we don't need S3; the grouping stage is what we're testing.
+        from unittest.mock import patch
+
+        with patch.object(Deployment, "sync_captures", return_value=3):
+            job = Job.objects.create(
+                name="Sync test",
+                deployment=deployment,
+                project=project,
+                job_type_key=DataStorageSyncJob.key,
+            )
+            job.run()
+            job.refresh_from_db()
+
+        self.assertEqual(job.status, JobState.SUCCESS.value)
+        regroup_stage = job.progress.get_stage(DataStorageSyncJob.regroup_stage_key)
+        self.assertEqual(regroup_stage.status, JobState.SUCCESS)
+        params = {p.key: p.value for p in regroup_stage.params}
+        self.assertIn("events_created", params)
+        self.assertIn("captures_grouped", params)
+        names = {p.name for p in regroup_stage.params}
+        self.assertIn("Captures grouped", names)
+        self.assertIn("Events created", names)
+
+    def test_sync_job_regroup_failure_propagates(self):
+        from unittest.mock import patch
+
+        project = Project.objects.create(name="Sync Job Failure Project")
+        deployment = Deployment.objects.create(name="Sync Job Failure Deployment", project=project)
+
+        job = Job.objects.create(
+            name="Sync regroup failure",
+            deployment=deployment,
+            project=project,
+            job_type_key=DataStorageSyncJob.key,
+        )
+        with patch.object(Deployment, "sync_captures", return_value=0), patch(
+            "ami.main.models.group_images_into_events",
+            side_effect=RuntimeError("regroup blew up"),
+        ):
+            with self.assertRaises(RuntimeError):
+                job.run()
+
+
+class TestJobSourceImageSingleFilter(APITestCase):
+    """Pin the ``?source_image_single=<id>`` query-parameter contract.
+
+    ``JobFilterSet`` declares it as a ``RelatedIdFilter`` (see ``ami/base/filters.py``),
+    and it must keep filtering jobs by the exact source image id. One deliberate
+    difference from the auto-generated ``ModelChoiceFilter``: an id with no matching row
+    returns an empty page instead of a validation error. Non-integer values are still
+    rejected.
+    """
+
+    def setUp(self):
+        self.project = Project.objects.create(name="Job Filter Test Project")
+        self.image_a = SourceImage.objects.create(path="a.jpg", project=self.project)
+        self.image_b = SourceImage.objects.create(path="b.jpg", project=self.project)
+        self.job_a = Job.objects.create(project=self.project, name="Job A", source_image_single=self.image_a)
+        self.job_b = Job.objects.create(project=self.project, name="Job B", source_image_single=self.image_b)
+        self.user = User.objects.create_user(  # type: ignore
+            email="jobfilters@insectai.org",
+            is_staff=True,
+            is_superuser=True,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_filters_jobs_by_source_image_id(self):
+        url = reverse_with_params(
+            "api:job-list",
+            params={"project_id": self.project.pk, "source_image_single": self.image_a.pk},
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual([row["id"] for row in data["results"]], [self.job_a.pk])
+
+    def test_unknown_id_returns_empty_page(self):
+        url = reverse_with_params(
+            "api:job-list",
+            params={"project_id": self.project.pk, "source_image_single": 99999999},
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["results"], [])
+
+    def test_non_numeric_id_is_rejected(self):
+        url = reverse_with_params(
+            "api:job-list",
+            params={"project_id": self.project.pk, "source_image_single": "abc"},
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_fractional_id_is_rejected(self):
+        """``1.5`` must 400 rather than be truncated to id 1 and match the wrong image."""
+        url = reverse_with_params(
+            "api:job-list",
+            params={"project_id": self.project.pk, "source_image_single": "1.5"},
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_out_of_range_id_returns_empty_page(self):
+        """An id wider than a bigint is an unknown id, not a server error: Postgres compares
+        it as numeric and matches nothing."""
+        url = reverse_with_params(
+            "api:job-list",
+            params={"project_id": self.project.pk, "source_image_single": "9" * 20},
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["results"], [])
+
+    def test_browsable_page_renders_number_input(self):
+        """The HTML filter form must not enumerate the source image table."""
+        url = reverse_with_params("api:job-list", params={"project_id": self.project.pk})
+        # An unauthenticated read gets the page without create forms, so the
+        # only form fields on the page belong to the filter form.
+        self.client.force_authenticate(user=None)
+        response = self.client.get(url, headers={"accept": "text/html"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        html = response.content.decode()
+        self.assertNotIn('<select name="source_image_single"', html)
+        self.assertIn('<input type="number" name="source_image_single"', html)
+
+
+class TestJobChoices(APITestCase):
+    """Choices endpoint for the occurrence job filter.
+
+    Pins what the dropdown relies on: only jobs that can write detections or
+    classifications, most recently created first, one capped response, and failed
+    jobs included because they may have written results before failing.
+    """
+
+    def setUp(self) -> None:
+        import datetime
+
+        from django.utils import timezone
+
+        self.user = User.objects.create_user(email="job-picker@insectai.org", is_staff=False)
+        self.project = Project.objects.create(name="Job picker project", owner=self.user)
+        other_project = Project.objects.create(name="Other job picker project", owner=self.user)
+        self.oldest = Job.objects.create(project=self.project, name="Oldest", job_type_key=MLJob.key)
+        self.failed = Job.objects.create(
+            project=self.project, name="Failed", job_type_key=PostProcessingJob.key, status=JobState.FAILURE
+        )
+        self.newest = Job.objects.create(project=self.project, name="Newest", job_type_key=MLJob.key)
+        for days_ago, job in enumerate([self.newest, self.failed, self.oldest]):
+            Job.objects.filter(pk=job.pk).update(created_at=timezone.now() - datetime.timedelta(days=days_ago * 10))
+        Job.objects.create(project=self.project, name="Export", job_type_key=DataExportJob.key)
+        Job.objects.create(project=other_project, name="Elsewhere", job_type_key=MLJob.key)
+        self.url = f"/api/v2/jobs/choices/?project_id={self.project.pk}"
+
+    def test_result_writing_jobs_most_recent_first(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([row["name"] for row in response.json()["results"]], ["Newest", "Failed", "Oldest"])
+
+    def test_a_project_is_required_and_must_exist(self):
+        response = self.client.get("/api/v2/jobs/choices/")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        response = self.client.get("/api/v2/jobs/choices/?project_id=999999")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_jobs_in_a_draft_project_are_listed_for_members_only(self):
+        draft_project = Project.objects.create(name="Draft job picker project", owner=self.user, draft=True)
+        Job.objects.create(project=draft_project, name="Secret", job_type_key=MLJob.key)
+        url = f"/api/v2/jobs/choices/?project_id={draft_project.pk}"
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
+
+        self.client.force_authenticate(self.user)  # The owner is a member of their project.
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([row["name"] for row in response.json()["results"]], ["Secret"])
+
+    def test_query_count_does_not_grow_with_the_number_of_jobs(self):
+        """No per-job work: listing eight jobs runs the same queries as listing three, for a member
+        whose permissions would otherwise be resolved on every row. Cachalot is off so every query
+        counts."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from ami.tests.fixtures.queries import no_query_cache
+
+        self.client.force_authenticate(self.user)  # The owner is a member of their project.
+
+        def list_choices() -> tuple[int, int]:
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(self.url)
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            return len(response.json()["results"]), len(queries.captured_queries)
+
+        with no_query_cache():
+            three_rows, three_rows_queries = list_choices()
+            Job.objects.bulk_create(
+                Job(project=self.project, name=f"More {index}", job_type_key=MLJob.key) for index in range(5)
+            )
+            eight_rows, eight_rows_queries = list_choices()
+        self.assertEqual((three_rows, eight_rows), (3, 8))
+        self.assertEqual(eight_rows_queries, three_rows_queries)
+
+    def test_a_dropdown_gets_one_capped_response_instead_of_pages(self):
+        Job.objects.bulk_create(
+            Job(project=self.project, name=f"Bulk {index}", job_type_key=MLJob.key) for index in range(120)
+        )
+        for query in ("", "&limit=500"):
+            with self.subTest(query=query):
+                body = self.client.get(f"{self.url}{query}").json()
+                self.assertEqual(len(body["results"]), 100)
+                self.assertEqual(body["count"], 123)

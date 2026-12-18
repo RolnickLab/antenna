@@ -2,6 +2,7 @@ from django_pydantic_field.rest_framework import SchemaField
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from ami.base.serializers import NoObjectPermissionsMixin
 from ami.exports.models import DataExport
 from ami.main.api.serializers import (
     DefaultSerializer,
@@ -190,6 +191,18 @@ class MinimalJobSerializer(DefaultSerializer):
     class Meta:
         model = Job
         fields = ["id", "pipeline_slug"]
+
+
+class JobChoiceSerializer(NoObjectPermissionsMixin, DefaultSerializer):
+    """What a job dropdown needs to name a job.
+
+    The job counterpart of ``SourceImageCollectionNestedSerializer``, which serves the capture
+    set choices: no counts or nested objects, so the choices query stays cheap.
+    """
+
+    class Meta:
+        model = Job
+        fields = ["id", "name", "details", "job_type_key", "created_at"]
 
 
 class MLJobTasksRequestSerializer(serializers.Serializer):

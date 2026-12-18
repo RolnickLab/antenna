@@ -14,7 +14,7 @@ export class Session {
 
     if (event.example_captures?.length) {
       this._exampleCaptures = event.example_captures?.map((capture: any) => ({
-        src: capture.url,
+        src: capture.thumbnails?.medium ?? capture.url,
       }))
     }
   }
@@ -36,6 +36,14 @@ export class Session {
 
   get deploymentId(): string {
     return `${this._event.deployment.id}`
+  }
+
+  get deviceLabel(): string | undefined {
+    return this._event.deployment.device?.name
+  }
+
+  get researchSiteLabel(): string | undefined {
+    return this._event.deployment.research_site?.name
   }
 
   get durationLabel(): string {
