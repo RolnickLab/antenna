@@ -1525,10 +1525,12 @@ class OccurrenceIdentificationSerializer(DefaultSerializer):
         # If the user can delete an identification then return a delete permission
         request: Request = self.context["request"]
         user = request.user
-        # Add delete permission if identification created by current user or user is a project manager
+        # Match Identification.check_permission("destroy"): a superuser, a project manager or the author may delete
         permissions = set()
-        if (user.is_authenticated and instance.user_id == user.pk) or request_has_role(
-            request, ProjectManager, instance
+        if (
+            user.is_superuser
+            or (user.is_authenticated and instance.user_id == user.pk)
+            or request_has_role(request, ProjectManager, instance)
         ):
             permissions.add("delete")
         instance_data["user_permissions"] = list(permissions)
