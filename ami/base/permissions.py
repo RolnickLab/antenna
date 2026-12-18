@@ -48,8 +48,7 @@ class PermissionsVersion:
     """
     A version number for permissions, so cached permission answers can tell they are out of date.
 
-    A cache records `current()` when it is filled, and is out of date once `changed_since()` is true.
-    The number is held in memory and is not shared between processes.
+    The number is not valid if shared between processes.
     """
 
     def __init__(self) -> None:
