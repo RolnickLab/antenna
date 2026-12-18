@@ -29,7 +29,12 @@ from ami.base.filters import DateRangeFilter, NullsLastOrderingFilter, RelatedId
 from ami.base.metadata import ResponseSchemaMetadata
 from ami.base.models import BaseQuerySet
 from ami.base.pagination import LimitOffsetPaginationWithPermissions
-from ami.base.permissions import IsActiveStaffOrReadOnly, IsProjectMemberOrReadOnly, ObjectPermission
+from ami.base.permissions import (
+    IsActiveStaffOrReadOnly,
+    IsProjectMemberOrReadOnly,
+    ObjectPermission,
+    prefetch_project_permissions,
+)
 from ami.base.serializers import DateRangeFilterSerializer, SingleParamSerializer
 from ami.base.views import ProjectMixin
 from ami.main.api.occurrence_history.serializers import OCCURRENCE_HISTORY_ENTRY_SCHEMA, serialize_history
@@ -226,8 +231,11 @@ class ProjectViewSet(DefaultViewSet, ProjectMixin):
 
     def paginate_queryset(self, queryset):
         page = super().paginate_queryset(queryset)
-        if page is not None and self.action == "list" and url_boolean_param(self.request, "with_counts"):
-            add_taxa_counts(page)
+        if page is not None and self.action == "list":
+            # Every row is a different project, so resolve the caller's permissions for the page at once.
+            prefetch_project_permissions(self.request, page)
+            if url_boolean_param(self.request, "with_counts"):
+                add_taxa_counts(page)
         return page
 
     def get_serializer_class(self):

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import logging
+import typing
 
 from django.contrib.auth.models import AbstractBaseUser, AnonymousUser, User
-from guardian.shortcuts import get_perms
+from django.db import transaction
+from guardian.core import ObjectPermissionChecker
 from rest_framework import permissions
 
 from ami.main.models import BaseModel
@@ -42,44 +44,146 @@ def filter_permissions(permissions, model_name):
     return filtered_permissions
 
 
+class PermissionsVersion:
+    """
+    A version number for permissions, so cached permission answers can tell they are out of date.
+
+    The number is not valid if shared between processes.
+    """
+
+    def __init__(self) -> None:
+        self._value = 0
+
+    def current(self) -> int:
+        return self._value
+
+    def bump(self) -> None:
+        self._value += 1
+
+    def changed_since(self, seen: int) -> bool:
+        return self._value != seen
+
+
+permissions_version = PermissionsVersion()
+
+
+class _RequestPermissions:
+    """The permission answers one request has looked up, for one user, at one permissions version."""
+
+    def __init__(self, user, version: int):
+        self.user = user
+        self.version = version
+        self.checker = ObjectPermissionChecker(user)
+        self.roles: dict[tuple[type, int], bool] = {}
+
+
+def mark_permissions_changed() -> None:
+    """Make every permission answer cached in this process out of date.
+
+    Bumps now, for reads later in the same transaction, and again on commit: a concurrent request
+    that read the old rows before the commit would otherwise keep them under the new number.
+    """
+    permissions_version.bump()
+    transaction.on_commit(permissions_version.bump)
+
+
+def _request_permissions(request) -> _RequestPermissions:
+    cached: _RequestPermissions | None = getattr(request, "_ami_permissions", None)
+    user = request.user
+    if cached is None or cached.user is not user or permissions_version.changed_since(cached.version):
+        cached = _RequestPermissions(user, permissions_version.current())
+        request._ami_permissions = cached
+    return cached
+
+
+def get_permission_checker(request) -> ObjectPermissionChecker:
+    """
+    Return one django-guardian permission checker for the request's user, reused for the whole request.
+
+    The checker remembers each project's permissions after the first lookup, so a response resolves
+    them once per project instead of once per serialized object, nested objects included. It lives on
+    the request, so it cannot reach another request or user, and it is replaced after any role or
+    permission change (`mark_permissions_changed`). See #1430.
+    """
+    return _request_permissions(request).checker
+
+
+def prefetch_project_permissions(request, projects: typing.Iterable) -> None:
+    """
+    Load the request user's permissions on many projects at once, for lists whose rows span projects.
+
+    Fills the request's checker (see `get_permission_checker`) with two queries in total, where a
+    lazy lookup would cost two queries for each project on the page.
+    """
+    projects = list(projects)
+    if projects:
+        get_permission_checker(request).prefetch_perms(projects)
+
+
+def request_has_role(request, role, instance: BaseModel) -> bool:
+    """
+    Return whether the request's user holds `role` on the instance's project, checked once per project.
+
+    `Role.has_role` runs a query on every call; the answer is cached beside the request's permission
+    checker and dropped with it.
+    """
+    project_pk = instance.get_project_pk()
+    if project_pk is None or not request.user.is_authenticated:
+        return False
+    roles = _request_permissions(request).roles
+    key = (role, project_pk)
+    if key not in roles:
+        roles[key] = role.has_role(request.user, instance.get_project())
+    return roles[key]
+
+
 def add_object_level_permissions(
-    user: AbstractBaseUser | AnonymousUser, instance: BaseModel, response_data: dict
+    user: AbstractBaseUser | AnonymousUser,
+    instance: BaseModel,
+    response_data: dict,
+    checker: ObjectPermissionChecker,
 ) -> dict:
     """
     Adds object-level permissions to the response data for a given user and instance.
     This function updates the `response_data` dictionary with the permissions that the
     specified `user` has on the given `instance`'s project.
+
+    Pass the request's checker (`get_permission_checker`) so rows on the same project share a lookup.
     """
 
     permissions = response_data.get("user_permissions", set())
     if isinstance(instance, BaseModel):
-        permissions.update(instance.get_user_object_permissions(user))
+        permissions.update(instance.get_user_object_permissions(user, checker))
     response_data["user_permissions"] = list(permissions)
     return response_data
 
 
-def add_collection_level_permissions(user: User | None, response_data: dict, model, project) -> dict:
+def add_collection_level_permissions(
+    user: User | None, response_data: dict, model, project, checker: ObjectPermissionChecker
+) -> dict:
     """Add collection-level permissions to the response data for a list view.
 
     This function modifies the `response_data` dictionary to include user permissions
     for creating new objects of the specified model type. If the user is logged in and
     is an active staff member, or if the user has create_model permission, the
     "create" permission is added to the `user_permissions` set in the `response_data`.
+
+    `checker` is the request's checker (`get_permission_checker`), so the list view reuses
+    the project permissions its rows already loaded.
     """
 
     logger.debug(f"add_collection_level_permissions model {model.__name__}, {type(model)} ")
     permissions = response_data.get("user_permissions", set())
     if user and user.is_superuser:
         permissions.add("create")
-    if user and project and f"create_{model.__name__.lower()}" in get_perms(user, project):
-        permissions.add("create")
+    if user and project:
+        if f"create_{model.__name__.lower()}" in checker.get_perms(project):
+            permissions.add("create")
     response_data["user_permissions"] = list(permissions)
     return response_data
 
 
-def add_m2m_object_permissions(
-    user, instance, project, response_data: dict, project_perms: set[str] | None = None
-) -> dict:
+def add_m2m_object_permissions(user, instance, project, response_data: dict, checker: ObjectPermissionChecker) -> dict:
     """
     Add object-level permissions for models with an M2M relationship to Project.
 
@@ -92,9 +196,12 @@ def add_m2m_object_permissions(
     granting any permissions (prevents cross-project permission leaks); uses
     `instance.projects`'s prefetch cache when the caller populated one.
 
-    `project_perms` lets a caller resolving many instances for the same
-    (user, project) pass in `guardian.get_perms(user, project)` once instead
-    of once per instance; pass None to look it up here as before.
+    The prefetch cache must hold the unfiltered relation: a filtered
+    `Prefetch("projects", queryset=...)` would narrow the check and deny
+    permissions the user really has.
+
+    Pass the request's checker (`get_permission_checker`) so rows on the same
+    project share one lookup.
 
     This is a temporary approach for the M2M permission gap described in #1120.
     Once that issue is resolved, this should be replaced by a generic permission
@@ -120,7 +227,7 @@ def add_m2m_object_permissions(
         perms.update(["update", "delete"])
     else:
         model_name = instance._meta.model_name
-        all_perms = project_perms if project_perms is not None else get_perms(user, project)
+        all_perms = checker.get_perms(project)
         for perm in all_perms:
             if perm.endswith(f"_{model_name}"):
                 action = perm.split("_", 1)[0]

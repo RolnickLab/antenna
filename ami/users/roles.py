@@ -4,6 +4,7 @@ from django.contrib.auth.models import Group, Permission
 from django.contrib.contenttypes.models import ContentType
 from guardian.models import GroupObjectPermission
 
+from ami.base.permissions import mark_permissions_changed
 from ami.main.models import Project
 
 logger = logging.getLogger(__name__)
@@ -269,3 +270,5 @@ def create_roles_for_project(project):
             ],
             ignore_conflicts=True,
         )
+    # The bulk writes above send no signals, so drop cached permission answers here.
+    mark_permissions_changed()

@@ -1,7 +1,7 @@
 from django.contrib.auth.models import AbstractUser, AnonymousUser
 from django.db import models
 from django.db.models import Q, QuerySet
-from guardian.shortcuts import get_perms
+from guardian.core import ObjectPermissionChecker
 
 import ami.tasks
 from ami.users.models import User
@@ -132,23 +132,69 @@ class BaseModel(models.Model):
 
         return getattr(cls, "project_accessor", None)
 
+    def _follow_project_accessor(self, include_last: bool):
+        """
+        Walk the project accessor from this instance, one related object at a time.
+
+        Returns (object reached, last accessor part), or None when there is no single project.
+        With include_last=False the walk stops before the last part, on the object that holds the
+        project foreign key.
+        """
+        accessor = self.get_project_accessor()
+        if accessor == "projects" or accessor is None:
+            return None
+        *path, last = accessor.split("__")
+        obj = self
+        for part in (path + [last]) if include_last else path:
+            obj = getattr(obj, part, None)
+            if obj is None:
+                return None
+        return obj, last
+
     def get_project(self):
         """Dynamically get the related project using the project_accessor."""
         from ami.main.models import Project
 
         if isinstance(self, Project):
             return self
+        reached = self._follow_project_accessor(include_last=True)
+        return reached[0] if reached else None
 
-        accessor = self.get_project_accessor()
-        if accessor == "projects" or accessor is None:
+    def get_project_pk(self) -> int | None:
+        """
+        Return the id of the related project without loading the project itself.
+
+        Reads the foreign key column on the last step of the project accessor, so a
+        permission lookup that only needs the id does not fetch the project row.
+        Returns None when the model has no single project (no project accessor, or a
+        many-to-many relation to projects), or when a foreign key on the path is empty.
+        """
+        from ami.main.models import Project
+
+        if isinstance(self, Project):
+            return self.pk
+        reached = self._follow_project_accessor(include_last=False)
+        if reached is None:
             return None
+        holder, last = reached
+        return getattr(holder, holder._meta.get_field(last).attname)
 
-        project = self
-        for part in accessor.split("__"):
-            project = getattr(project, part, None)
-            if project is None:
-                break
-        return project
+    def get_user_project_perms(self, user, checker: ObjectPermissionChecker) -> list[str]:
+        """
+        Return the user's permission codenames on this instance's project, or [] without one.
+
+        `checker` is the request's permission checker, from `get_permission_checker(request)`.
+        It caches each project's permissions, so a response looks them up once per project
+        instead of once per row. See #1430.
+        """
+        from ami.main.models import Project
+
+        project_pk = self.get_project_pk()
+        if project_pk is None:
+            return []
+        # The checker keys its cache on the content type and pk only, so an unsaved
+        # placeholder resolves the same permissions as the loaded project.
+        return checker.get_perms(Project(pk=project_pk))
 
     def __str__(self) -> str:
         """All django models should have this method."""
@@ -166,17 +212,13 @@ class BaseModel(models.Model):
         """Update calculated fields specific to each model."""
         pass
 
-    def _get_object_perms(self, user):
+    def _get_object_perms(self, user, checker: ObjectPermissionChecker):
         """
         Get the object-level permissions for the user on this instance.
         This method retrieves permissions like `update_modelname`, `create_modelname`, etc.
         """
-        project = self.get_project()
-        if not project:
-            return []
-
         model_name = self._meta.model_name
-        all_perms = get_perms(user, project)
+        all_perms = self.get_user_project_perms(user, checker)
         object_perms = [perm for perm in all_perms if perm.endswith(f"_{model_name}")]
         return object_perms
 
@@ -222,17 +264,17 @@ class BaseModel(models.Model):
 
         return user.has_perm(permission_codename, project)
 
-    def get_user_object_permissions(self, user) -> list[str]:
+    def get_user_object_permissions(self, user, checker: ObjectPermissionChecker) -> list[str]:
         """
         Returns a list of object-level permissions the user has on this instance.
         This is used by frontend to determine what actions the user can perform.
         """
         # Return all permissions for superusers
         if user.is_superuser:
-            allowed_custom_actions = self.get_custom_user_permissions(user)
+            allowed_custom_actions = self.get_custom_user_permissions(user, checker)
             return ["update", "delete"] + allowed_custom_actions
 
-        object_perms = self._get_object_perms(user)
+        object_perms = self._get_object_perms(user, checker)
         # Check for update and delete permissions
         allowed_actions = set()
         for perm in object_perms:
@@ -240,15 +282,17 @@ class BaseModel(models.Model):
             if action in {"update", "delete"}:
                 allowed_actions.add(action)
 
-        allowed_custom_actions = self.get_custom_user_permissions(user)
+        allowed_custom_actions = self.get_custom_user_permissions(user, checker)
         allowed_actions.update(set(allowed_custom_actions))
         return list(allowed_actions)
 
-    def get_custom_user_permissions(self, user: AbstractUser | AnonymousUser) -> list[str]:
+    def get_custom_user_permissions(
+        self, user: AbstractUser | AnonymousUser, checker: ObjectPermissionChecker
+    ) -> list[str]:
         """
         Returns a list of custom permissions (not standard CRUD actions) that the user has on this instance.
         """
-        object_perms = self._get_object_perms(user)
+        object_perms = self._get_object_perms(user, checker)
         custom_perms = set()
         # Extract custom permissions that are not standard CRUD actions
         for perm in object_perms:

@@ -8,7 +8,7 @@ from rest_framework import serializers
 from rest_framework.request import Request
 from rest_framework.reverse import reverse
 
-from .permissions import add_object_level_permissions
+from .permissions import add_object_level_permissions, get_permission_checker
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,7 @@ class DefaultSerializer(serializers.HyperlinkedModelSerializer):
             user=user,
             instance=instance,
             response_data=instance_data,
+            checker=get_permission_checker(request),
         )
 
     def to_representation(self, instance):
@@ -64,8 +65,7 @@ class NoObjectPermissionsMixin:
     Return an empty ``user_permissions`` list instead of looking it up for each object.
 
     Use it on read-only objects nested in other responses, where the client does not need
-    per-object permissions and the lookup would cost several queries per object.
-    List it before the serializer base class. See #1430 for removing the per-object cost everywhere.
+    per-object permissions. List it before the serializer base class.
     """
 
     def get_permissions(self, instance, instance_data):

@@ -2,11 +2,14 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.db import transaction
-from django.db.models.signals import m2m_changed
+from django.db.models.signals import m2m_changed, post_delete, post_save
 from django.dispatch import receiver
+from guardian.models import GroupObjectPermission, UserObjectPermission
 
+from ami.base.permissions import mark_permissions_changed
 from ami.main.models import Project, UserProjectMembership
 from ami.users.roles import Role, create_roles_for_project
 
@@ -107,3 +110,17 @@ def manage_project_membership(sender, instance, action, reverse, model, pk_set, 
                     if not has_any_role:
                         UserProjectMembership.objects.filter(project=project, user=user).delete()
                         logger.info(f"Removed {user.email} from project {project.name} members")
+
+
+@receiver(m2m_changed, sender=Group.user_set.through)
+@receiver(m2m_changed, sender=Group.permissions.through)
+@receiver(m2m_changed, sender=get_user_model().user_permissions.through)
+@receiver(post_save, sender=GroupObjectPermission)
+@receiver(post_delete, sender=GroupObjectPermission)
+@receiver(post_save, sender=UserObjectPermission)
+@receiver(post_delete, sender=UserObjectPermission)
+@receiver(post_save, sender=get_user_model())
+def drop_cached_permissions(sender, **kwargs):
+    """Make requests look up permissions again after a role, permission or user flag changes."""
+    if kwargs.get("action", "post_").startswith("post_"):
+        mark_permissions_changed()
