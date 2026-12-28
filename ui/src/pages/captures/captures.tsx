@@ -1,9 +1,10 @@
 import { FilterControl } from 'components/filtering/filter-control'
 import { FilterSection } from 'components/filtering/filter-section'
 import { useCaptures } from 'data-services/hooks/captures/useCaptures'
-import { useTaxaLists } from 'data-services/hooks/taxa-lists/useTaxaLists'
+import { useTaxaListOptions } from 'data-services/hooks/taxa-lists/useTaxaLists'
 import { Grid2X2Icon, TableIcon } from 'lucide-react'
 import {
+  Button,
   ColumnSettings,
   PageFooter,
   PageHeader,
@@ -42,7 +43,15 @@ export const Captures = () => {
   })
   const { selectedView, setSelectedView } = useSelectedView('table')
   const { filters } = useFilters()
-  const { taxaLists = [] } = useTaxaLists({ projectId: projectId as string })
+  const {
+    data: taxaLists = [],
+    isError: taxaListsFailed,
+    refetch: retryTaxaLists,
+  } = useTaxaListOptions(projectId as string)
+  const hasListFilter = filters.some(
+    ({ field, value }) =>
+      value && (field === 'taxa_list_id' || field === 'not_taxa_list_id')
+  )
   const { sort, setSort } = useSort({
     field: 'timestamp',
     order: 'desc',
@@ -69,11 +78,16 @@ export const Captures = () => {
           <FilterControl field="collections" />
           <FilterControl field="processed" />
           <FilterControl field="taxon" />
-          {taxaLists.length > 0 && (
+          {(taxaLists.length > 0 || hasListFilter) && (
             <>
               <FilterControl data={taxaLists} field="taxa_list_id" />
               <FilterControl data={taxaLists} field="not_taxa_list_id" />
             </>
+          )}
+          {taxaListsFailed && (
+            <Button variant="outline" onClick={() => retryTaxaLists()}>
+              {translate(STRING.RETRY)} {translate(STRING.NAV_ITEM_TAXA_LISTS)}
+            </Button>
           )}
           <FilterControl field="deployment" />
           <FilterControl field="deployment__device" />
