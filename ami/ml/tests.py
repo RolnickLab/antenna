@@ -690,6 +690,82 @@ class TestPipeline(TestCase):
         self.assertEqual(set(detections.values_list("job_id", flat=True)), {first_job.pk})
         self.assertEqual(set(classifications.values_list("job_id", flat=True)), {first_job.pk})
 
+    def test_repeat_detection_with_fractional_drift_keeps_the_box_and_occurrence(self):
+        image = self.test_images[0]
+        results = self.fake_pipeline_results([image], self.pipeline)
+        response = results.detections[0]
+        results.detections = [response]
+        # The two runs in #1614 differ by up to 0.002 pixels.
+        response.bbox = BoundingBox.from_coords([3371.7947, 0.0, 3622.3025, 164.2589])
+        save_results(results)
+        original = image.detections.get()
+        self.assertIsNotNone(original.occurrence_id)
+
+        response.bbox = BoundingBox.from_coords([3371.7966, 0.0, 3622.3020, 164.2569])
+        response.classifications[1].scores = [0.999]
+        save_results(results)
+
+        saved = image.detections.get()
+        self.assertEqual(saved.pk, original.pk)
+        self.assertEqual(saved.bbox, original.bbox)
+        self.assertEqual(saved.occurrence_id, original.occurrence_id)
+        self.assertTrue(saved.classifications.filter(score=0.999).exists())
+
+    def test_exact_match_takes_priority_over_an_earlier_nearby_box(self):
+        image = self.test_images[0]
+        results = self.fake_pipeline_results([image], self.pipeline)
+        exact = results.detections[0]
+        exact.bbox = BoundingBox(x1=10, y1=10, x2=210, y2=210)
+        results.detections = [exact]
+        save_results(results)
+        original = image.detections.get()
+
+        nearby = exact.copy(deep=True)
+        nearby.bbox = BoundingBox(x1=10.1, y1=10, x2=210, y2=210)
+        nearby.classifications[1].scores = [0.111]
+        results.detections = [nearby, exact]
+        save_results(results)
+
+        other = image.detections.exclude(pk=original.pk).get()
+        self.assertNotEqual(other.occurrence_id, original.occurrence_id)
+        self.assertTrue(other.classifications.filter(score=0.111).exists())
+        self.assertFalse(original.classifications.filter(score=0.111).exists())
+
+    def test_nearby_insect_and_a_box_from_another_detector_are_not_repeat_detections(self):
+        first, second = self.test_images
+        results = self.fake_pipeline_results(self.test_images, self.pipeline)
+        for response in results.detections:
+            response.bbox = BoundingBox(x1=0, y1=0, x2=100, y2=100)
+        save_results(results)
+
+        other = Algorithm.objects.create(key="other-detector", name="Other detector", task_type="detection")
+        second.detections.update(detection_algorithm=other)
+        results.detections[0].bbox = BoundingBox(x1=2, y1=0, x2=102, y2=100)
+        results.detections[1].bbox = BoundingBox(x1=0, y1=0, x2=100.1, y2=100)
+        save_results(results)
+
+        self.assertEqual(first.detections.count(), 2)
+        self.assertEqual(second.detections.count(), 2)
+
+    def test_competing_boxes_do_not_share_a_detection(self):
+        first, second = self.test_images
+        results = self.fake_pipeline_results(self.test_images, self.pipeline)
+        left, right = results.detections
+
+        def box(response, x2):
+            other = response.copy(deep=True)
+            other.bbox = BoundingBox(x1=0, y1=0, x2=x2, y2=200)
+            return other
+
+        # Two new boxes compete for one stored detection on the first capture, and vice versa on the second.
+        results.detections = [box(left, 200), box(right, 199.9), box(right, 200.1)]
+        save_results(results)
+        results.detections = [box(left, 199.9), box(left, 200.1), box(right, 200)]
+        save_results(results)
+
+        for image in (first, second):
+            self.assertEqual(image.detections.values("occurrence_id").distinct().count(), 3)
+
     def test_each_classification_lands_on_its_own_detection_in_a_batch_of_new_and_existing_boxes(self):
         """Each classification is saved on the detection its response came from, in a batch that
         mixes a new box, an already-stored box and a box whose capture does not exist. See #1436."""

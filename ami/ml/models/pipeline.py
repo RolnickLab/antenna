@@ -43,6 +43,7 @@ from ami.ml.models.algorithm import Algorithm, AlgorithmCategoryMap
 from ami.ml.schemas import (
     AlgorithmConfigResponse,
     AlgorithmReference,
+    BoundingBox,
     ClassificationResponse,
     DetectionRequest,
     DetectionResponse,
@@ -631,6 +632,55 @@ def get_or_create_detection(
     return detection, created
 
 
+def _repeat_box(first: BoundingBox, second: BoundingBox) -> bool:
+    """Require 99% intersection over union to tolerate drift without matching merely nearby insects."""
+    width = min(first.x2, second.x2) - max(first.x1, second.x1)
+    height = min(first.y2, second.y2) - max(first.y1, second.y1)
+    if width <= 0 or height <= 0:
+        return False
+
+    intersection = width * height
+    union = first.width * first.height + second.width * second.height - intersection
+    return intersection >= 0.99 * union
+
+
+def _reuse_repeat_detections(saved: list[tuple[Detection, DetectionResponse]]) -> None:
+    """Give exact matches priority, then reuse only unambiguous pairs on the same capture and detector."""
+    pending = collections.defaultdict(list)
+    claimed = set()
+    for index, (detection, response) in enumerate(saved):
+        if detection.pk is not None:
+            claimed.add(detection.pk)
+        elif response.bbox is not None:
+            pending[detection.source_image_id].append(index)
+
+    candidates = collections.defaultdict(list)
+    uses = collections.Counter()
+    for stored in Detection.objects.valid().filter(source_image_id__in=pending).defer("similarity_vector"):
+        if stored.pk in claimed:
+            continue
+        bbox = BoundingBox.from_coords(stored.bbox, raise_on_error=False)
+        if bbox is None:
+            continue
+        for index in pending[stored.source_image_id]:
+            incoming, response = saved[index]
+            if incoming.detection_algorithm_id != stored.detection_algorithm_id:
+                continue
+            if response.bbox is not None and _repeat_box(response.bbox, bbox):
+                candidates[index].append(stored)
+                uses[stored.pk] += 1
+
+    # In a crowded image, never pick between two insects based on response order.
+    for index, matches in candidates.items():
+        if len(matches) == 1 and uses[matches[0].pk] == 1:
+            stored = matches[0]
+            incoming, response = saved[index]
+            if incoming.path and not stored.path:
+                stored.path = incoming.path
+                stored.save(update_fields=["path"])
+            saved[index] = stored, response
+
+
 def create_detections(
     detections: list[DetectionResponse],
     algorithms_known: dict[str, Algorithm],
@@ -654,7 +704,6 @@ def create_detections(
     source_image_map = {str(source_image.pk): source_image for source_image in source_images}
 
     saved: list[tuple[Detection, DetectionResponse]] = []
-    new_detections: list[Detection] = []
 
     for detection_resp in detections:
         source_image = source_image_map.get(detection_resp.source_image_id)
@@ -662,7 +711,7 @@ def create_detections(
             logger.error(f"Source image {detection_resp.source_image_id} not found, skipping Detection creation")
             continue
 
-        detection, created = get_or_create_detection(
+        detection, _ = get_or_create_detection(
             source_image=source_image,
             detection_resp=detection_resp,
             algorithms_known=algorithms_known,
@@ -670,10 +719,10 @@ def create_detections(
             logger=logger,
             job_id=job_id,
         )
-        if created:
-            new_detections.append(detection)
         saved.append((detection, detection_resp))
 
+    _reuse_repeat_detections(saved)
+    new_detections = [detection for detection, _ in saved if detection.pk is None]
     Detection.objects.bulk_create(new_detections)
     logger.info(
         f"Created {len(new_detections)} new detections and matched {len(saved) - len(new_detections)} responses to "
