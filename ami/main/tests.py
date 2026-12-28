@@ -2319,6 +2319,59 @@ class TestSessionDetailStationDeviceAndSite(APITestCase):
         self.assertEqual(queries_with, queries_without)
 
 
+class TestCaptureTaxonFilters(APITestCase):
+    def setUp(self):
+        self.project, deployment = setup_test_project(reuse=False)
+        self.project.default_filters_score_threshold = 0.6
+        self.project.save()
+        self.client.force_authenticate(User.objects.create_user(email="capture-filter@insectai.org"))
+        self.family = Taxon.objects.create(name="Saturniidae", rank="FAMILY")
+        self.child = Taxon.objects.create(name="Actias luna", rank="SPECIES", parent=self.family)
+        self.other = Taxon.objects.create(name="Other moth", rank="SPECIES")
+        self.taxa_list = TaxaList.objects.create(name="Silk moths")
+        self.taxa_list.projects.add(self.project)
+        self.taxa_list.taxa.add(self.family)
+        self.mixed, self.faint, self.single = create_captures(deployment, num_nights=1, images_per_night=3)
+        for capture, taxon, score in [
+            (self.mixed, self.child, 0.9),
+            (self.mixed, self.child, 0.8),
+            (self.mixed, self.other, 0.9),
+            (self.faint, self.child, 0.2),
+            (self.single, self.family, 0.9),
+        ]:
+            occurrence = Occurrence.objects.create(
+                project=self.project,
+                deployment=deployment,
+                event=capture.event,
+                determination=taxon,
+                determination_score=score,
+            )
+            Detection.objects.create(source_image=capture, occurrence=occurrence, bbox=[0.1, 0.1, 0.2, 0.2])
+
+    def assert_captures(self, *expected, **filters):
+        response = self.client.get("/api/v2/captures/", {"project_id": self.project.pk, **filters})
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        self.assertCountEqual([row["id"] for row in response.json()["results"]], [c.pk for c in expected])
+        self.assertEqual(response.json()["count"], len(expected))
+
+    def test_taxon_includes_children_once_and_respects_project_defaults(self):
+        self.assert_captures(self.mixed, self.single, taxon=self.family.pk)
+        self.assert_captures(self.mixed, taxon=self.child.pk, processed="true")
+        self.project.default_filters_exclude_taxa.add(self.child)
+        self.assert_captures(self.single, taxon=self.family.pk)
+        self.assert_captures(self.mixed, self.faint, taxon=self.child.pk, apply_defaults="false")
+
+    def test_invalid_filter_ids(self):
+        for key in ("taxon", "taxa_list_id", "not_taxa_list_id"):
+            response = self.client.get("/api/v2/captures/", {"project_id": self.project.pk, key: "bad"})
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_list_and_taxon_must_match_the_same_occurrence(self):
+        self.assert_captures(self.mixed, self.single, taxa_list_id=self.taxa_list.pk)
+        self.assert_captures(self.mixed, not_taxa_list_id=self.taxa_list.pk)
+        self.assert_captures(taxon=self.other.pk, taxa_list_id=self.taxa_list.pk)
+
+
 class TestCapturesLastProcessed(APITestCase):
     """
     The captures list annotates and can order by ``last_processed`` — the most

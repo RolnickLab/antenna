@@ -688,6 +688,7 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
             # It's cumbersome to override the default list view, so customize the queryset here
             queryset = self.filter_by_processed(queryset)
             queryset = self.filter_by_has_detections(queryset)
+            queryset = self.filter_by_taxon(queryset, project)
             queryset = self.annotate_last_processed(queryset)
 
         elif self.action == "retrieve":
@@ -752,6 +753,25 @@ class SourceImageViewSet(DefaultViewSet, ProjectMixin):
                 has_detections=models.Exists(Detection.objects.valid().filter(source_image=models.OuterRef("pk"))),
             ).filter(has_detections=has_detections)
         return queryset
+
+    def filter_by_taxon(self, queryset: QuerySet, project: Project | None) -> QuerySet:
+        params = self.request.query_params
+        keys = ("taxon", "taxa_list_id", "not_taxa_list_id")
+        if not any(params.get(key) for key in keys):
+            return queryset
+
+        for key in keys:
+            value = params.get(key)
+            if value and (not value.isdecimal() or len(value) > 19 or not 0 < int(value) < 2**63):
+                raise api_exceptions.ValidationError({key: "Expected a positive integer."})
+
+        # A capture may show several insects. All filters must match the same occurrence.
+        occurrences = Occurrence.objects.filter(project=project, determination__isnull=False)
+        occurrences = occurrences.apply_default_filters(project, self.request)
+        occurrences = CustomOccurrenceDeterminationFilter().filter_queryset(self.request, occurrences, self)
+        occurrences = OccurrenceTaxaListFilter().filter_queryset(self.request, occurrences, self)
+        detections = Detection.objects.valid().filter(source_image=models.OuterRef("pk"), occurrence__in=occurrences)
+        return queryset.filter(models.Exists(detections))
 
     def annotate_last_processed(self, queryset: QuerySet) -> QuerySet:
         """
