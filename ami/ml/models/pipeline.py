@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from ami.jobs.models import Job
     from ami.ml.models import ProcessingService, ProjectPipelineConfig
 
@@ -16,7 +18,7 @@ import uuid
 from urllib.parse import urljoin
 
 import requests
-from django.db import models
+from django.db import models, transaction
 from django.utils.text import slugify
 from django.utils.timezone import now
 from django_pydantic_field import SchemaField
@@ -43,6 +45,7 @@ from ami.ml.models.algorithm import Algorithm, AlgorithmCategoryMap
 from ami.ml.schemas import (
     AlgorithmConfigResponse,
     AlgorithmReference,
+    BoundingBox,
     ClassificationResponse,
     DetectionRequest,
     DetectionResponse,
@@ -631,11 +634,67 @@ def get_or_create_detection(
     return detection, created
 
 
+def _repeat_box(first: BoundingBox, second: BoundingBox) -> bool:
+    """Require 99% intersection over union to tolerate drift without matching merely nearby insects."""
+    width = min(first.x2, second.x2) - max(first.x1, second.x1)
+    height = min(first.y2, second.y2) - max(first.y1, second.y1)
+    if width <= 0 or height <= 0:
+        return False
+
+    intersection = width * height
+    union = first.width * first.height + second.width * second.height - intersection
+    return intersection >= 0.99 * union
+
+
+def _reuse_repeat_detections(
+    saved: list[tuple[Detection, DetectionResponse]], job_started_at: datetime | None
+) -> None:
+    """Give exact matches priority, then reuse only unambiguous pairs on the same capture and detector."""
+    pending = collections.defaultdict(list)
+    claimed = set()
+    for index, (detection, response) in enumerate(saved):
+        if detection.pk is not None:
+            claimed.add(detection.pk)
+        elif response.bbox is not None:
+            pending[detection.source_image_id].append(index)
+
+    candidates = collections.defaultdict(list)
+    uses = collections.Counter()
+    existing = Detection.objects.valid().filter(source_image_id__in=pending).defer("similarity_vector")
+    if job_started_at is not None:
+        # A redelivery must not acquire competing matches from later runs. See #1614.
+        existing = existing.filter(created_at__lt=job_started_at)
+    for stored in existing:
+        if stored.pk in claimed:
+            continue
+        bbox = BoundingBox.from_coords(stored.bbox, raise_on_error=False)
+        if bbox is None:
+            continue
+        for index in pending[stored.source_image_id]:
+            incoming, response = saved[index]
+            if incoming.detection_algorithm_id != stored.detection_algorithm_id:
+                continue
+            if response.bbox is not None and _repeat_box(response.bbox, bbox):
+                candidates[index].append(stored)
+                uses[stored.pk] += 1
+
+    # In a crowded image, never pick between two insects based on response order.
+    for index, matches in candidates.items():
+        if len(matches) == 1 and uses[matches[0].pk] == 1:
+            stored = matches[0]
+            incoming, response = saved[index]
+            if incoming.path and not stored.path:
+                stored.path = incoming.path
+                stored.save(update_fields=["path"])
+            saved[index] = stored, response
+
+
 def create_detections(
     detections: list[DetectionResponse],
     algorithms_known: dict[str, Algorithm],
     logger: logging.Logger = logger,
     job_id: int | None = None,
+    job_started_at: datetime | None = None,
 ) -> list[tuple[Detection, DetectionResponse]]:
     """
     Save the detections in a results response, creating new rows in bulk and reusing existing ones.
@@ -647,6 +706,7 @@ def create_detections(
     capture is missing is skipped. See #1436.
 
     :param detections: A list of DetectionResponse objects
+    :param job_started_at: Only consider boxes stored before this job for approximate matches.
     :param algorithms_known: A dictionary of algorithms registered in the pipeline, keyed by the algorithm key
     """
     source_image_ids = {detection.source_image_id for detection in detections}
@@ -654,7 +714,6 @@ def create_detections(
     source_image_map = {str(source_image.pk): source_image for source_image in source_images}
 
     saved: list[tuple[Detection, DetectionResponse]] = []
-    new_detections: list[Detection] = []
 
     for detection_resp in detections:
         source_image = source_image_map.get(detection_resp.source_image_id)
@@ -662,7 +721,7 @@ def create_detections(
             logger.error(f"Source image {detection_resp.source_image_id} not found, skipping Detection creation")
             continue
 
-        detection, created = get_or_create_detection(
+        detection, _ = get_or_create_detection(
             source_image=source_image,
             detection_resp=detection_resp,
             algorithms_known=algorithms_known,
@@ -670,10 +729,10 @@ def create_detections(
             logger=logger,
             job_id=job_id,
         )
-        if created:
-            new_detections.append(detection)
         saved.append((detection, detection_resp))
 
+    _reuse_repeat_detections(saved, job_started_at)
+    new_detections = [detection for detection, _ in saved if detection.pk is None]
     Detection.objects.bulk_create(new_detections)
     logger.info(
         f"Created {len(new_detections)} new detections and matched {len(saved) - len(new_detections)} responses to "
@@ -935,7 +994,7 @@ def create_and_update_occurrences_for_detections(
         detections_to_update = []
 
         for detection in detections:
-            if not detection.occurrence:
+            if detection.occurrence_id is None:
                 occurrence = Occurrence(
                     event=detection.source_image.event,
                     deployment=detection.source_image.deployment,
@@ -951,24 +1010,26 @@ def create_and_update_occurrences_for_detections(
         Detection.objects.bulk_update(detections_to_update, ["occurrence"])
         logger.info(f"Updated {len(detections_to_update)} detections with occurrences")
 
-        occurrences_to_update = []
-        occurrences_to_leave = []
-        for detection in detections:
-            assert detection.occurrence, f"No occurrence found for detection {detection}"
-            needs_update = update_occurrence_determination(
-                detection.occurrence,
-                current_determination=detection.occurrence.determination,
-                save=False,
+        # Lock this capture's occurrences in a consistent order before reading identifications.
+        # A human decision saved during a rerun must win over the machine score. See #1486.
+        with transaction.atomic():
+            locked = (
+                Occurrence.objects.filter(pk__in=[d.occurrence_id for d in detections])
+                .select_for_update(of=("self",), no_key=True)
+                .order_by("pk")
             )
-            if needs_update:
-                occurrences_to_update.append(detection.occurrence)
-            else:
-                occurrences_to_leave.append(detection.occurrence)
+            by_id = {occ.pk: occ for occ in locked}
+            for detection in detections:
+                detection.occurrence = by_id[detection.occurrence_id]
 
-        Occurrence.objects.bulk_update(occurrences_to_update, ["determination", "determination_score"])
+            changed = [
+                occ
+                for occ in by_id.values()
+                if update_occurrence_determination(occ, current_determination=occ.determination, save=False)
+            ]
+            Occurrence.objects.bulk_update(changed, ["determination", "determination_score"])
         logger.info(
-            f"Updated the determination of {len(occurrences_to_update)} occurrences, "
-            f"left {len(occurrences_to_leave)} unchanged"
+            f"Updated the determination of {len(changed)} occurrences, left {len(by_id) - len(changed)} unchanged"
         )
 
         SourceImage.objects.get(pk=source_image_id).save()
@@ -1084,6 +1145,7 @@ def save_results(
         algorithms_known=algorithms_known,
         logger=job_logger,
         job_id=job.pk if job else None,
+        job_started_at=(job.started_at or job.created_at) if job else None,
     )
     detections = [detection for detection, _ in saved_detections]
 
