@@ -711,6 +711,33 @@ class TestPipeline(TestCase):
         self.assertEqual(saved.occurrence_id, original.occurrence_id)
         self.assertTrue(saved.classifications.filter(score=0.999).exists())
 
+    def test_retry_keeps_its_match_when_a_later_job_finds_a_nearby_insect(self):
+        from ami.jobs.models import Job
+
+        image = self.test_images[0]
+        results = self.fake_pipeline_results([image], self.pipeline)
+        exact = results.detections[0]
+        exact.bbox = BoundingBox(x1=0, y1=0, x2=200, y2=200)
+        results.detections = [exact]
+        save_results(results)
+        original = image.detections.get()
+
+        job = Job.objects.create(project=self.project, name="Repeat", pipeline=self.pipeline)
+        repeat = results.copy(deep=True)
+        repeat.detections[0].bbox = BoundingBox(x1=0, y1=0, x2=200.1, y2=200)
+        save_results(repeat, job_id=job.pk)
+        self.assertEqual(image.detections.get(), original)
+
+        nearby = exact.copy(deep=True)
+        nearby.bbox = BoundingBox(x1=0, y1=0, x2=200.2, y2=200)
+        results.detections.append(nearby)
+        save_results(results)
+        self.assertEqual(image.detections.count(), 2)
+
+        retried = save_results(repeat, job_id=job.pk, return_created=True)
+        self.assertEqual(retried.detections, [original])
+        self.assertEqual(image.detections.count(), 2)
+
     def test_exact_match_takes_priority_over_an_earlier_nearby_box(self):
         image = self.test_images[0]
         results = self.fake_pipeline_results([image], self.pipeline)
