@@ -32,7 +32,11 @@ it.each([false, true])(
 
     const trigger = screen.getByRole('button', { name })
     fireEvent.click(trigger)
-    expect(await screen.findByRole('combobox')).toBeInTheDocument()
+    expect(
+      await screen.findByRole('combobox', {
+        name: translate(STRING.FIELD_LABEL_TAXON),
+      })
+    ).toBeInTheDocument()
 
     fireEvent.click(
       screen.getByRole('button', { name: translate(STRING.CANCEL) })

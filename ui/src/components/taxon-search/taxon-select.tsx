@@ -2,6 +2,7 @@ import { Taxon } from 'data-services/models/taxa'
 import { ChevronDownIcon, Loader2Icon } from 'lucide-react'
 import { Button, Popover } from 'nova-ui-kit'
 import { useState } from 'react'
+import { STRING, translate } from 'utils/language'
 import { TaxonSearch } from './taxon-search'
 
 export const TaxonSelect = ({
@@ -22,6 +23,7 @@ export const TaxonSelect = ({
       <Popover.Trigger asChild>
         <Button
           aria-expanded={open}
+          aria-label={translate(STRING.FIELD_LABEL_TAXON)}
           className="w-full justify-between px-4 text-muted-foreground font-normal"
           role="combobox"
           type="button"
