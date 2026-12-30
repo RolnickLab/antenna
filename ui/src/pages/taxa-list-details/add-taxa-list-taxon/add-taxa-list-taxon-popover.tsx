@@ -27,14 +27,12 @@ export const AddTaxaListTaxonPopover = ({
           </Popover.Trigger>
         </BasicTooltip>
       ) : (
-        <Button size="small" variant="outline">
-          <PlusIcon className="w-4 h-4" />
-          <span>
-            {translate(STRING.ENTITY_ADD, {
-              type: translate(STRING.ENTITY_TYPE_TAXON),
-            })}
-          </span>
-        </Button>
+        <Popover.Trigger asChild>
+          <Button size="small" variant="outline">
+            <PlusIcon className="w-4 h-4" />
+            <span>{buttonLabel}</span>
+          </Button>
+        </Popover.Trigger>
       )}
       <Popover.Portal>
         <Popover.Content align="end" className="p-0 w-72">
